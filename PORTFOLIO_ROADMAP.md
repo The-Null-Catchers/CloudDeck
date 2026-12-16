@@ -71,7 +71,7 @@ Completed in this continuation: six inspected historical Chromium images with ex
 Next priorities remain:
 
 1. Verify final-head five-job CI. Cold full browser suite (4/4) and repeated capture (3/3) now pass; reviewed latest images and raw local burst/recovery measurements are committed.
-2. Independent S3 and MySQL restore/retention/interruption in disposable services.
+2. Independent S3 and MySQL restore/interruption in disposable services: agent-level coverage done (`scripts/backup-integration.sh`, `backup-integration` CI job). Retention and API-driven drills remain.
 3. Real lab Linux pairing, Docker/systemd permission operations and deployment failure/rollback.
 4. Worker/API/Redis crash recovery and two-instance fault injection, including ticket affinity.
 5. Full control-plane DR rehearsal and representative load measurements.

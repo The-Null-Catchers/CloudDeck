@@ -194,28 +194,40 @@ func uploadS3BackupWithMetadata(ctx context.Context,config s3BackupConfig,path,l
  request.ContentLength=info.Size()
  request.Header.Set("Content-Type",contentType)
  signS3Request(request,config,payloadHash,time.Now(),extra)
+ // From here on the object may exist remotely. Any failure removes it so an
+ // unverified backup is never left behind under a key the API will not track.
+ removeUnverified:=func(cause error)error{
+  cleanupCtx,cancel:=context.WithTimeout(context.Background(),30*time.Second)
+  defer cancel()
+  if deleteErr:=deleteS3Backup(cleanupCtx,config,objectKey);deleteErr!=nil{
+   return fmt.Errorf("%w; the unverified S3 object could not be removed",cause)
+  }
+  return cause
+ }
  response,err:=s3HTTPClient(30*time.Minute).Do(request)
- if err!=nil{return "",errors.New("S3 upload failed")}
+ if err!=nil{return "",removeUnverified(errors.New("S3 upload failed"))}
  _,_=io.Copy(io.Discard,io.LimitReader(response.Body,64*1024))
  response.Body.Close()
  if response.StatusCode<200||response.StatusCode>=300{return "",fmt.Errorf("S3 upload returned HTTP %d",response.StatusCode)}
 
- head,err:=http.NewRequestWithContext(ctx,http.MethodHead,target.String(),nil)
- if err!=nil{return "",errors.New("unable to prepare S3 verification")}
- signS3Request(head,config,emptySHA256(),time.Now(),nil)
- verified,err:=s3HTTPClient(30*time.Second).Do(head)
- if err!=nil{return "",errors.New("S3 verification failed")}
- verified.Body.Close()
- if verified.StatusCode<200||verified.StatusCode>=300{return "",fmt.Errorf("S3 verification returned HTTP %d",verified.StatusCode)}
- if verified.ContentLength!=info.Size(){return "",errors.New("S3 verification size mismatch")}
- if !strings.EqualFold(strings.TrimSpace(verified.Header.Get("x-amz-meta-clouddeck-sha256")),sha){return "",errors.New("S3 verification checksum metadata mismatch")}
- if encrypted{
-  if strings.TrimSpace(verified.Header.Get("x-amz-meta-clouddeck-encryption"))!="aes-256-gcm-chunked-v2"{return "",errors.New("S3 verification encryption metadata mismatch")}
-  if strings.TrimSpace(verified.Header.Get("x-amz-meta-clouddeck-key-version"))!=strconv.FormatUint(uint64(keyVersion),10){return "",errors.New("S3 verification encryption key version mismatch")}
-  if !strings.EqualFold(strings.TrimSpace(verified.Header.Get("x-amz-meta-clouddeck-cipher-sha256")),payloadHash){return "",errors.New("S3 verification cipher checksum metadata mismatch")}
-  if metadata!=nil{*metadata=backupEncryptionMetadata{Algorithm:backupEncryptionAlgorithm,KeyVersion:keyVersion,CipherSHA256:payloadHash}}
-  if sizeBytes!=nil{*sizeBytes=info.Size()}
- }
+ verifyErr:=func()error{
+  head,err:=http.NewRequestWithContext(ctx,http.MethodHead,target.String(),nil)
+  if err!=nil{return errors.New("unable to prepare S3 verification")}
+  signS3Request(head,config,emptySHA256(),time.Now(),nil)
+  verified,err:=s3HTTPClient(30*time.Second).Do(head)
+  if err!=nil{return errors.New("S3 verification failed")}
+  verified.Body.Close()
+  if verified.StatusCode<200||verified.StatusCode>=300{return fmt.Errorf("S3 verification returned HTTP %d",verified.StatusCode)}
+  if verified.ContentLength!=info.Size(){return errors.New("S3 verification size mismatch")}
+  if !strings.EqualFold(strings.TrimSpace(verified.Header.Get("x-amz-meta-clouddeck-sha256")),sha){return errors.New("S3 verification checksum metadata mismatch")}
+  if strings.TrimSpace(verified.Header.Get("x-amz-meta-clouddeck-encryption"))!="aes-256-gcm-chunked-v2"{return errors.New("S3 verification encryption metadata mismatch")}
+  if strings.TrimSpace(verified.Header.Get("x-amz-meta-clouddeck-key-version"))!=strconv.FormatUint(uint64(keyVersion),10){return errors.New("S3 verification encryption key version mismatch")}
+  if !strings.EqualFold(strings.TrimSpace(verified.Header.Get("x-amz-meta-clouddeck-cipher-sha256")),payloadHash){return errors.New("S3 verification cipher checksum metadata mismatch")}
+  return nil
+ }()
+ if verifyErr!=nil{return "",removeUnverified(verifyErr)}
+ if metadata!=nil{*metadata=backupEncryptionMetadata{Algorithm:backupEncryptionAlgorithm,KeyVersion:keyVersion,CipherSHA256:payloadHash}}
+ if sizeBytes!=nil{*sizeBytes=info.Size()}
  return objectKey,nil
 }
 

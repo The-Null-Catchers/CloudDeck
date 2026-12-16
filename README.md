@@ -143,6 +143,8 @@ The helper refuses Caddy changes unless that import exists. Nginx apply verifies
 - [Engineering case study](docs/CASE_STUDY.md)
 - [Portfolio demo](docs/PORTFOLIO_DEMO.md)
 - [Portfolio evidence and remaining gates](docs/PORTFOLIO_EVIDENCE.md)
+- [Recovery runbook and backup integration suite](docs/RECOVERY_RUNBOOK.md)
+- [Glossary](docs/GLOSSARY.md)
 
 ## Current roadmap
 
@@ -151,7 +153,7 @@ The main product surfaces and operational workflows are functional. Remaining wo
 1. End-to-end browser coverage for critical operator workflows.
 2. Broader concurrency and failure-mode integration tests; the highest-value cross-workspace isolation paths now have dedicated integration coverage.
 3. Control-plane metrics/tracing, queue dashboards, SLOs, and operational runbooks.
-4. Validate authenticated local/S3 backup payload encryption, versioned keys, and isolated restore drills at the exact release SHA.
+4. Validate authenticated local/S3 backup payload encryption, versioned keys, and isolated restore drills at the exact release SHA. Agent-level S3, PostgreSQL and MySQL recovery now runs against disposable real servers in the `backup-integration` CI job (`scripts/backup-integration.sh`); API/worker-driven drills, retention and production-like storage remain open.
 5. Richer rollout strategies such as staged/canary/blue-green orchestration where appropriate.
 6. Mobile release signing/store automation and deeper parity with the web console.
 7. Disaster-recovery drills and larger multi-instance/load tests.
