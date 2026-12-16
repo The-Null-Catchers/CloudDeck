@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — MySQL staged restore
+
+- Restore MySQL through a `clouddeck_restore_<id>` staging database with one atomic `RENAME TABLE` activation; keep replaced tables in `clouddeck_restore_<id>_pre`, reported to the API and audit log (ADR 0002).
+- Kill the server-side MySQL connection on cancellation, so a stalled statement cannot complete after the agent reports failure.
+- Refuse dumps with views, routines, events or triggers, and foreign `USE` statements, before they execute.
+
 ## Unreleased — API backup workflow reliability
 
 - Fix scheduled backups, which never ran: the scheduler passed `'scheduler'` into the `inet` audit IP column, so every due run failed before creating a row and the error was swallowed.

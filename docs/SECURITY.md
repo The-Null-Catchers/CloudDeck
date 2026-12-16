@@ -64,6 +64,8 @@ Backup creation and deletion require `backup.manage` (admins/owners); viewers an
 
 At start-up, before accepting commands, the agent removes leftover temporary entries from `CLOUDDECK_BACKUP_DIR` (`.database-backup-*`, `.database-restore-*`, `.restore-download-*`, `.filesystem-restore-download-*`, `.clouddeck-*`). A process killed mid-backup cannot run its deferred cleanup. The real-agent workflow test showed such a crash leaving the plaintext dump staging directory, including its `.pgpass` credential file, on disk. Symlinks are not followed, and `<uuid>.tar.gz` archives are never removed. A plaintext archive staged for an S3 upload that was killed before encryption therefore remains until an operator removes it (see the recovery runbook).
 
+MySQL staged restore requires granting the agent account database-level privileges on `` `clouddeck\_restore\_%`.* `` (no global privileges). The dump filter refuses any `USE` of a database other than the backup's own, and drops `CREATE DATABASE`, so a dump cannot write outside staging. Pre-restore databases hold replaced production data: protect and drop them like the source. Cancelled restores `KILL` their server connection so no statement completes after failure is reported.
+
 Database backup archives contain only the dump directory. Temporary PostgreSQL/MySQL credential files remain in a separate parent staging directory and are removed with staging on success or failure. Passwords containing NUL or line breaks and option-shaped database names are rejected before execution. Regression tests inspect both archive formats and failed-run cleanup.
 
 

@@ -126,3 +126,19 @@ Results for `CLOUDDECK_IT_PG_MAJOR=17 scripts/backup-integration.sh all` (79 s w
 Other local checks: Go test, race, build and vet (with and without the integration tag); npm lint and typecheck; **91/91 API tests** (79 previous + 12 new), 2/2 web tests and the production build, against disposable PostgreSQL 17 and Redis 7.
 
 Not covered by this phase: MySQL through the API (agent-level only); directory and Docker-volume jobs against a real host; TLS object storage; AWS S3 and MinIO; multiple API replicas during a crash; a real API process crash (simulated by abandoned rows; ADR 0001 explains why the time threshold is safe); and orphaned objects produced by an agent finishing after the API stopped waiting. Timings are from tiny synthetic datasets and are not RPO/RTO.
+
+## December 17 MySQL staged restore (Phase 3)
+
+Branch `feat/mysql-staged-restore`, stacked on PR #88. The owner chose the staging-database design (ADR 0002). Same host and tools as above: MySQL 8.4 server, MySQL 8.4.13 client locally (CI uses the runner's 8.0 client).
+
+`CLOUDDECK_IT_PG_MAJOR=17 scripts/backup-integration.sh all` passed with 46 Go tests and subtests and **7/7** real-agent API tests in 86 s. No containers remained afterwards, and the credential scan found 0 matches. MySQL-specific results:
+
+- The interrupted MySQL restore (a lock stalls activation, then the context is cancelled) now leaves the target **unchanged**, with no staging database left. This matches PostgreSQL.
+- Every successful restore leaves exactly one `clouddeck_restore_<id>_pre` database, holding exactly the replaced state (fingerprint compared).
+- A dump containing a trigger is refused before replay, with the target unchanged.
+- Through the API and the real agent, a 2,000 + 500 row parent/child dataset with a foreign key restored exactly. The API response and audit log carry the recovery-point name, and no staging database remained.
+- With the server-side `KILL` disabled, the interrupted-restore test failed. The stalled `RENAME TABLE` applied the restore after failure was reported, so the kill is required, not defensive.
+
+Unit tests cover the dump filter: it drops `CREATE DATABASE`/`USE`; refuses foreign `USE`, `DELIMITER`, views, triggers, events and `ALTER DATABASE`; doesn't flag the same text inside row data; and keeps passwords out of every `mysql` invocation. Also passing: Go test, race, build and vet; npm lint and typecheck; **91/91 API tests**; 2/2 web tests; and the production build.
+
+Not covered: MySQL 8.0 servers (CI only uses the 8.0 client), dumps with views/routines/events/triggers (refused by design), cross-table foreign keys from tables outside the backup, and an agent killed mid-restore (leaves a staging database; see the runbook).

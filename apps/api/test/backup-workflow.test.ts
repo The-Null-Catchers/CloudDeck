@@ -228,6 +228,15 @@ test('backup workflow enforces RBAC, audits every step, applies retention safely
     const statuses = (await pool.query('SELECT status FROM backup_restores WHERE backup_id=$1 ORDER BY created_at', [latest.id])).rows.map(row => row.status);
     assert.deepEqual(statuses, ['failed', 'failed', 'successful']);
     assert.deepEqual((await auditFor(succeeded.json().id)).map(row => row.action), ['backup.restore.requested', 'backup.restore.completed']);
+
+    // MySQL staged restores report where the replaced tables were kept.
+    queue('backup.restoreFilesystem', {data: {restored: true, preRestoreDatabase: 'clouddeck_restore_0123456789ab_pre'}});
+    const staged = await restore(owner.headers);
+    assert.equal(staged.statusCode, 201, staged.body);
+    assert.equal(staged.json().pre_restore_database, 'clouddeck_restore_0123456789ab_pre');
+    assert.equal((await auditFor(staged.json().id)).at(-1)!.metadata.preRestoreDatabase, 'clouddeck_restore_0123456789ab_pre');
+    queue('backup.restoreFilesystem', {data: {restored: true, preRestoreDatabase: 'appdb`; DROP DATABASE x'}});
+    assert.equal((await restore(owner.headers)).statusCode, 502, 'a malformed recovery-point name is not accepted');
   });
 
   await t.test('an agent disconnect during a backup fails the run instead of leaving it running', async () => {

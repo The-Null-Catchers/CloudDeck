@@ -113,24 +113,35 @@ func extractDatabaseRestoreDump(archivePath,kind,expectedSHA,stagingRoot string)
  return dumpPath,cleanup,nil
 }
 
+type databaseRestoreResult struct {
+ // PreRestoreDatabase names the MySQL database holding the tables a staged
+ // restore replaced; empty for PostgreSQL or when no table was replaced.
+ PreRestoreDatabase string
+}
+
 func restoreDatabase(ctx context.Context,payload databaseRestorePayload)error{
- if payload.Kind!="postgres"&&payload.Kind!="mysql"{return errors.New("unsupported database restore kind")}
- if err:=validateDatabaseBackupConfig(payload.Kind,payload.DatabaseName,payload.Database);err!=nil{return err}
+ _,err:=restoreDatabaseWithResult(ctx,payload)
+ return err
+}
+
+func restoreDatabaseWithResult(ctx context.Context,payload databaseRestorePayload)(databaseRestoreResult,error){
+ if payload.Kind!="postgres"&&payload.Kind!="mysql"{return databaseRestoreResult{},errors.New("unsupported database restore kind")}
+ if err:=validateDatabaseBackupConfig(payload.Kind,payload.DatabaseName,payload.Database);err!=nil{return databaseRestoreResult{},err}
  archivePath,downloadCleanup,err:=restoreArchivePath(ctx,payload)
- if err!=nil{return err}
+ if err!=nil{return databaseRestoreResult{},err}
  defer downloadCleanup()
  root,err:=restoreStagingRoot()
- if err!=nil{return err}
+ if err!=nil{return databaseRestoreResult{},err}
  dumpPath,cleanup,err:=extractDatabaseRestoreDump(archivePath,payload.Kind,payload.ExpectedSHA256,root)
- if err!=nil{return err}
+ if err!=nil{return databaseRestoreResult{},err}
  defer cleanup()
 
  if payload.Kind=="postgres"{
   binary,err:=databaseTool("CLOUDDECK_PG_RESTORE_BIN","/usr/bin/pg_restore")
-  if err!=nil{return err}
+  if err!=nil{return databaseRestoreResult{},err}
   pgpassPath:=filepath.Join(filepath.Dir(dumpPath),".pgpass")
   pgpass:=strings.Join([]string{pgpassEscape(payload.Database.Host),strconv.Itoa(payload.Database.Port),pgpassEscape(payload.DatabaseName),pgpassEscape(payload.Database.Username),pgpassEscape(payload.Database.Password)},":")+"\n"
-  if err:=writeCredentialFile(pgpassPath,pgpass);err!=nil{return errors.New("unable to prepare PostgreSQL restore credentials")}
+  if err:=writeCredentialFile(pgpassPath,pgpass);err!=nil{return databaseRestoreResult{},errors.New("unable to prepare PostgreSQL restore credentials")}
   command:=exec.CommandContext(ctx,binary,
    "--host",payload.Database.Host,
    "--port",strconv.Itoa(payload.Database.Port),
@@ -150,39 +161,20 @@ func restoreDatabase(ctx context.Context,payload databaseRestorePayload)error{
   command.Stdout=io.Discard
   command.Stderr=io.Discard
   if err:=command.Run();err!=nil{
-   if ctx.Err()!=nil{return errors.New("PostgreSQL restore timed out or was cancelled")}
-   return errors.New("PostgreSQL restore command failed")
+   if ctx.Err()!=nil{return databaseRestoreResult{},errors.New("PostgreSQL restore timed out or was cancelled")}
+   return databaseRestoreResult{},errors.New("PostgreSQL restore command failed")
   }
-  return nil
+  return databaseRestoreResult{},nil
  }
 
  binary,err:=databaseTool("CLOUDDECK_MYSQL_BIN","/usr/bin/mysql")
- if err!=nil{return err}
+ if err!=nil{return databaseRestoreResult{},err}
  defaultsPath:=filepath.Join(filepath.Dir(dumpPath),"mysql.cnf")
  defaults:="[client]\npassword=\""+mysqlOptionEscape(payload.Database.Password)+"\"\n"
- if err:=writeCredentialFile(defaultsPath,defaults);err!=nil{return errors.New("unable to prepare MySQL restore credentials")}
- input,err:=os.Open(dumpPath)
- if err!=nil{return errors.New("unable to open MySQL restore dump")}
- defer input.Close()
- sslArg:="--ssl-mode=REQUIRED"
- if payload.Database.SSLMode=="disable"{sslArg="--ssl-mode=DISABLED"}
- command:=exec.CommandContext(ctx,binary,
-  "--defaults-extra-file="+defaultsPath,
-  "--host="+payload.Database.Host,
-  "--port="+strconv.Itoa(payload.Database.Port),
-  "--user="+payload.Database.Username,
-  sslArg,
-  "--database="+payload.DatabaseName,
- )
- command.Env=commandEnvironment()
- command.Stdin=input
- command.Stdout=io.Discard
- command.Stderr=io.Discard
- if err:=command.Run();err!=nil{
-  if ctx.Err()!=nil{return errors.New("MySQL restore timed out or was cancelled")}
-  return errors.New("MySQL restore command failed")
- }
- return nil
+ if err:=writeCredentialFile(defaultsPath,defaults);err!=nil{return databaseRestoreResult{},errors.New("unable to prepare MySQL restore credentials")}
+ pre,err:=stagedMySQLRestore(ctx,mysqlClient{binary:binary,defaultsPath:defaultsPath,config:payload.Database},payload.DatabaseName,dumpPath)
+ if err!=nil{return databaseRestoreResult{},err}
+ return databaseRestoreResult{PreRestoreDatabase:pre},nil
 }
 
 func executeDatabaseRestoreCommand(ctx context.Context,command agentCommand,write func(any)error){
@@ -190,8 +182,11 @@ func executeDatabaseRestoreCommand(ctx context.Context,command agentCommand,writ
  if command.Type!="command"||command.RequestID==""||command.Action!="backup.restoreDatabase"{result.Error="Invalid database restore command";_ = write(result);return}
  var payload databaseRestorePayload
  if err:=decodeStrict(command.Payload,&payload);err!=nil{result.Error="Invalid database restore payload";_ = write(result);return}
- if err:=restoreDatabase(ctx,payload);err!=nil{result.Error=err.Error();_ = write(result);return}
+ restored,err:=restoreDatabaseWithResult(ctx,payload)
+ if err!=nil{result.Error=err.Error();_ = write(result);return}
  result.Success=true
- result.Data=map[string]bool{"restored":true}
+ data:=map[string]any{"restored":true}
+ if restored.PreRestoreDatabase!=""{data["preRestoreDatabase"]=restored.PreRestoreDatabase}
+ result.Data=data
  _=write(result)
 }

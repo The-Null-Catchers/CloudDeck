@@ -24,6 +24,8 @@ Terms used in CloudDeck's backup, recovery and verification documents.
 
 **Plaintext checksum** — SHA-256 of the unencrypted `.tar.gz` archive, stored as `x-amz-meta-clouddeck-sha256` and in the manifest. It is verified again after decryption and before a restore touches its target.
 
+**Pre-restore database** — `clouddeck_restore_<id>_pre`, where a MySQL staged restore moves the tables it replaced. It is the recovery point for undoing that restore. See ADR 0002.
+
 **Reconciler** — The step at the start of each backup scheduler tick that fails abandoned `running` backups and restores (older than the command timeout plus grace) and retries stale `expiring` deletions. See ADR 0001.
 
 **Restore target** — The database (or directory) a restore writes into. The API restores a database backup into the database it was taken from. Integration tests confirm that a sibling database on the same server is not modified.
@@ -39,5 +41,7 @@ Terms used in CloudDeck's backup, recovery and verification documents.
 **Skipped run** — A due scheduled run that did not start because the server was offline, the job was already running or a restore was in progress. It is audited as `backup.run.skipped`, and no backup row is created.
 
 **Stale operation** — A backup or restore row still `running` after `STALE_OPERATION_MS` (35 minutes). No API process can still complete it, so the reconciler marks it failed.
+
+**Staged restore (MySQL)** — Replaying a dump into a temporary `clouddeck_restore_<id>` database, validating it, then swapping its tables into the target with one atomic `RENAME TABLE`.
 
 **Synthetic data** — Deterministic generated rows and files used for verification. No production or customer data is used in tests or evidence.

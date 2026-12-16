@@ -180,7 +180,7 @@ For `targetType: "s3"`, the payload also contains a validated transient S3 confi
 
 For local targets the storage key must equal `<backup-id>.tar.gz`. For S3 targets the key must end with the same UUID-derived filename and remain inside the configured object prefix. The Agent verifies the full archive checksum before extracting only `dump/database.dump` (PostgreSQL) or `dump/database.sql` (MySQL).
 
-PostgreSQL restores use fixed `pg_restore` arguments with clean/if-exists and exit-on-error behavior. MySQL restores use the fixed `mysql` client with the dump on stdin. Neither path invokes a shell or accepts arbitrary SQL from the API.
+PostgreSQL restores use fixed `pg_restore` arguments with clean/if-exists and exit-on-error behavior. MySQL restores use the fixed `mysql` client to replay the dump into a `clouddeck_restore_<id>` staging database, validate it and activate it with one atomic `RENAME TABLE`. The replaced tables are moved to `clouddeck_restore_<id>_pre`, whose name is returned as `preRestoreDatabase` (ADR 0002). Neither path invokes a shell or accepts arbitrary SQL from the API.
 
 
 ### Typed filesystem restore
