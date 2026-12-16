@@ -102,3 +102,27 @@ Each production fix was checked by reverting it and rerunning the affected test 
 Both tests pass with the fixes. Further findings (PostgreSQL client/server version skew, MySQL `sslMode: disable` versus `caching_sha2_password`, non-atomic MySQL replay) and the suite's limits are in the [recovery runbook](RECOVERY_RUNBOOK.md#findings-from-real-infrastructure).
 
 Other local checks at this branch: Go `test`, `test -race`, `build` and `vet`, with and without `-tags integration`; npm lint, typecheck, migrations, 79 API tests, 2 browser-client tests and the production build, against disposable PostgreSQL 17 and Redis 7 on Node 26.15.0 (CI uses Node 22). Flutter is not installed locally, so mobile checks rely on CI. The `backup-integration` CI job runs the same suite on ubuntu-24.04 with PostgreSQL 16 and the runner's native client tools. The PR records its exact-head CI result.
+
+## December 17 API backup workflow (Phase 2)
+
+Branch `fix/backup-workflow-recovery`, based on main `c6d1b2f876290fc6eab16791685cb963d9a526ac`. Post-merge [CI run 49814708026](https://github.com/The-Null-Catchers/CloudDeck/actions/runs/49814708026) at that main passed all six jobs, including `mobile-ios` and `backup-integration`. This closes the PR #87 `mobile-ios` question: earlier attempts never acquired a macOS runner. Same host as December 16. Rootless Podman, Go 1.23.12, host PostgreSQL clients 18.7 against PostgreSQL 17 (`CLOUDDECK_IT_PG_MAJOR=17`), Node 26.15.0 locally (CI uses 22).
+
+Defects found by tests that exercise the real API path for the first time:
+
+| Defect | Effect before the fix | How it was confirmed |
+| --- | --- | --- |
+| `jsonb_build_object('entryCount',$5,…)` with an untyped parameter | PostgreSQL rejected the success update, so every agent-verified backup was recorded as `failed` | Reverting the cast makes `a verified run succeeds…` fail with `could not determine data type of parameter $5` |
+| Scheduler passed `'scheduler'` as the audit IP (`inet` column) | Every scheduled run failed before creating a row; the error was swallowed, so scheduled backups never ran | Reverting makes the scheduler subtest fail |
+| No reconciliation of `running` rows | An API crash blocked the job permanently (HTTP 409), and scheduled runs were skipped without any record | Abandoned-row subtest |
+| Retention vs restore race; swallowed, unaudited retention errors | An archive could be deleted while it was being restored; failures were invisible | Retention subtests |
+| Agent SIGKILL during a backup | Left the plaintext dump staging directory and its `.pgpass` file on disk | Real-agent E2E scenario failed with `.database-backup-*` remaining; passes with start-up cleanup |
+
+Results for `CLOUDDECK_IT_PG_MAJOR=17 scripts/backup-integration.sh all` (79 s wall time including start-up and teardown):
+
+- Go agent suite: 45 tests and subtests passed, 0 failed.
+- Real API + real agent suite: 6 of 6 passed (3 S3 backups with retention, exact restore, wrong credentials, agent crash and reconnect, job deletion).
+- No containers left afterwards. The log scan for credential-shaped strings found 0 matches.
+
+Other local checks: Go test, race, build and vet (with and without the integration tag); npm lint and typecheck; **91/91 API tests** (79 previous + 12 new), 2/2 web tests and the production build, against disposable PostgreSQL 17 and Redis 7.
+
+Not covered by this phase: MySQL through the API (agent-level only); directory and Docker-volume jobs against a real host; TLS object storage; AWS S3 and MinIO; multiple API replicas during a crash; a real API process crash (simulated by abandoned rows; ADR 0001 explains why the time threshold is safe); and orphaned objects produced by an agent finishing after the API stopped waiting. Timings are from tiny synthetic datasets and are not RPO/RTO.

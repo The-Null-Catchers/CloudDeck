@@ -145,6 +145,7 @@ The helper refuses Caddy changes unless that import exists. Nginx apply verifies
 - [Portfolio evidence and remaining gates](docs/PORTFOLIO_EVIDENCE.md)
 - [Recovery runbook and backup integration suite](docs/RECOVERY_RUNBOOK.md)
 - [Glossary](docs/GLOSSARY.md)
+- [Architecture decision records](docs/adr/README.md)
 
 ## Current roadmap
 

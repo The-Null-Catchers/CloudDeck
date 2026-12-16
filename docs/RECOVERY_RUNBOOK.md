@@ -14,7 +14,7 @@ Redis stores dispatch and ephemeral routing state. PostgreSQL stores deployment/
 2. Restore PostgreSQL into a separate empty database. Apply only migrations required by the selected application revision. Validate organization/member counts, server identities, deployments, backup manifests, restore history and secret metadata.
 3. Restore persistent object/local backup data and compare object count, byte count, plaintext and ciphertext checksums with the recorded manifest. Configure the retained keyring without printing it.
 4. Start private Redis and one API replica. PostgreSQL reconcilers enqueue **queued** deployments and pending notifications. Inspect retained BullMQ completed/failed job IDs: a reconciler calling `add` does not itself reset an existing completed job. Preserve evidence before removing any stale lab queue entry.
-5. Review active deployments and running backup/restore rows manually. Automatic safe completion after a crash is not established: active deployment state is not replayed by the queued-only reconciler; backup/restore rows can remain `running`. A lease expiry alone does not prove a host process stopped. Inspect the disposable agent/runtime before resolving state; never blindly retry a destructive operation.
+5. Review active deployments and running backup/restore rows manually. Automatic safe completion after a crash is not established: active deployment state is not replayed by the queued-only reconciler; backup/restore rows left `running` by a lost API process are failed automatically about 35 minutes after they started, and `expiring` retention rows are retried (ADR 0001). Until then the job returns HTTP 409. A lease expiry alone does not prove a host process stopped. Inspect the disposable agent/runtime before resolving state; never blindly retry a destructive operation.
 6. Reconnect the lab agent with its original protected credential. Verify a new heartbeat, fresh metric bucket, offline-to-online behavior and authorized read. Confirm a viewer cannot restart a container or open a terminal.
 7. Check API/web readiness, workspace counts and deployment history. Test terminal/log subscriptions with HTTP-to-WebSocket replica affinity. Restart one API, then Redis, and record reconnect behavior and any lost transient stream data.
 8. Restore one encrypted directory backup into its original **disposable** source path; verify contents, root/nested/file permissions and unrelated files. Rotate keys and repeat with the historical key. Reject missing/wrong keys and corrupt ciphertext without target changes. Assert no plaintext staging remains.
@@ -64,6 +64,26 @@ Covered scenarios:
   - a restore interrupted by a held lock
   - an unchanged sibling database throughout
   - no staging leftovers after every step
+
+## API workflow suite (real API + real agent)
+
+`scripts/backup-integration.sh test` also builds the Go agent binary, migrates a separate disposable control-plane database (`clouddeck_control`, owned by its own role) and runs `apps/api/test/real-agent/*.test.ts`. The test starts the real API in-process. The agent pairs over HTTP with a one-time token passed through its environment, then connects over WebSocket. Backups, retention, restores and job deletion are driven only through the HTTP API, and S3 objects are checked with an independent SigV4 client.
+
+| Scenario | Verified |
+| --- | --- |
+| Three PostgreSQL → S3 runs, retention count 2 | Each run `successful` only after S3 HEAD; stored object is `CDBKENC2` with no plaintext; the oldest object returns HTTP 404 and its row is gone; `backup.retention.deleted` audited |
+| Owner restore of the 2nd backup after mutation | Row count and content hash match that backup exactly; restore requested/completed audited; viewer gets 403 for run and restore |
+| Wrong database password secret | Run `failed` with `database dump command failed`; neither response, row nor audit metadata contains any credential; no S3 object |
+| Agent SIGKILLed while `pg_dump` is blocked | Run `failed` with `Agent disconnected`; no S3 object; the restarted agent reconnects with its stored credential (no re-pairing), removes the leftover staging directory and the next run succeeds |
+| Job deletion | Every stored S3 object returns 404; agent staging empty |
+
+`apps/api/test/backup-workflow.test.ts` (in the required `node` job, with a synthetic WebSocket agent) covers the control-plane rules: RBAC for owner, operator, viewer and other workspaces; audit for every step; failed and unverified agent results; concurrent-run rejection; retention failure and retry; retention skipping a backup under restore; refusing restores of expiring backups; agent disconnect; reconciliation of abandoned backups, restores and expiring rows; at-most-once scheduler claiming under concurrent ticks; audited skipped scheduled runs; and job deletion.
+
+### Recovering from an interrupted backup or restore
+
+- **Job returns HTTP 409 "already running" after an API crash.** Wait for reconciliation, which happens 35 minutes after the run started. Do not edit rows by hand while any API replica could still be waiting.
+- **Restore marked "Interrupted".** The agent may have finished, partly applied, or never started the restore. Inspect the target. For PostgreSQL the restore is transactional, so the target is either fully restored or unchanged. For MySQL, restore from the pre-restore snapshot if needed (see findings below).
+- **Backup marked failed or interrupted.** The agent may still have produced an archive. Look for an S3 object `<prefix>/<backup-id>.tar.gz`, or a local `<backup-id>.tar.gz` in `CLOUDDECK_BACKUP_DIR`, for that backup ID. If you find one, delete it manually: no row references it and retention will not remove it. A local file starting with gzip magic (`1f 8b`) rather than `CDBKENC2` is a plaintext archive from an S3 upload that was interrupted before encryption.
 
 ## Findings from real infrastructure
 

@@ -1,10 +1,11 @@
 import {pool} from './db.js';
-import {executeBackupJob,nextBackupRun,backupSchedule} from './backups.js';
+import {executeBackupJob,nextBackupRun,backupSchedule,reconcileStaleBackupOperations} from './backups.js';
 
 const INTERVAL_MS=30_000;
 const CLAIM_LIMIT=10;
 
 export async function runDueBackupJobs(now=new Date()){
+  await reconcileStaleBackupOperations(now);
   const due=await pool.query(
     `WITH candidates AS (
        SELECT id
@@ -35,8 +36,10 @@ export async function runDueBackupJobs(now=new Date()){
     const schedule=backupSchedule.parse(row.schedule);
     if(schedule==='manual')continue;
     try{
-      await executeBackupJob(row.id,{actorId:null,ip:'scheduler',trigger:'schedule'});
+      await executeBackupJob(row.id,{actorId:null,ip:null,trigger:'schedule'});
     }catch(error){
+      // Failures are recorded on the backup row and in the audit log, and
+      // skipped runs are audited as backup.run.skipped.
       void error;
     }
   }

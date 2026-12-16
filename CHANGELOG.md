@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased — API backup workflow reliability
+
+- Fix scheduled backups, which never ran: the scheduler passed `'scheduler'` into the `inet` audit IP column, so every due run failed before creating a row and the error was swallowed.
+- Fix backup completion: an untyped `jsonb_build_object` parameter made PostgreSQL reject the success update, so every agent-verified backup was recorded as failed.
+- Fail backups and restores abandoned by a lost API process after the command timeout plus grace, with audit, instead of blocking the job forever (ADR 0001).
+- Stage retention deletions through a new `expiring` state; skip backups under restore; audit deleted, failed and skipped deletions; retry failures.
+- Refuse job deletion while a backup, restore or retention deletion is in progress; audit skipped scheduled runs.
+- Remove leftover agent staging entries (plaintext dumps, credential files) at agent start-up.
+- Add database-backed API workflow tests and a real API + real agent + SeaweedFS + PostgreSQL end-to-end suite; add the ADR index.
+
 ## Unreleased — disposable backup integration infrastructure
 
 - Run agent backup/restore against real disposable infrastructure: SeaweedFS (S3-compatible, SigV4), PostgreSQL 16/17 and MySQL 8.4, using per-run synthetic credentials (`scripts/backup-integration.sh`, non-required `backup-integration` CI job).
