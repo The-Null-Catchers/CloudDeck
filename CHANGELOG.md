@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — disposable backup integration infrastructure
+
+- Run agent backup/restore against real disposable infrastructure: SeaweedFS (S3-compatible, SigV4), PostgreSQL 16/17 and MySQL 8.4, using per-run synthetic credentials (`scripts/backup-integration.sh`, non-required `backup-integration` CI job).
+- Delete an uploaded S3 object when HEAD verification fails or the connection breaks after the PUT is sent, so unverified objects are not left in the bucket.
+- Run PostgreSQL restores with `--single-transaction`, so an interrupted or failed restore rolls back instead of leaving dropped tables.
+- Record PostgreSQL client/server version, MySQL TLS-mode and MySQL atomicity findings in the recovery runbook; add a glossary.
+
 ## Unreleased — PR #84 portfolio continuation
 
 - Prevent pairing-token exposure in installer process arguments; validate malformed/short/long keys, bounded versions and missing inputs before pairing with isolated installer tests.

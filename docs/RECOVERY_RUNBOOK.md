@@ -18,8 +18,65 @@ Redis stores dispatch and ephemeral routing state. PostgreSQL stores deployment/
 6. Reconnect the lab agent with its original protected credential. Verify a new heartbeat, fresh metric bucket, offline-to-online behavior and authorized read. Confirm a viewer cannot restart a container or open a terminal.
 7. Check API/web readiness, workspace counts and deployment history. Test terminal/log subscriptions with HTTP-to-WebSocket replica affinity. Restart one API, then Redis, and record reconnect behavior and any lost transient stream data.
 8. Restore one encrypted directory backup into its original **disposable** source path; verify contents, root/nested/file permissions and unrelated files. Rotate keys and repeat with the historical key. Reject missing/wrong keys and corrupt ciphertext without target changes. Assert no plaintext staging remains.
-9. Repeat database restores against separate disposable PostgreSQL/MySQL sources with deterministic row counts and content hashes. Exercise wrong credentials and interruption. MySQL SQL restore and current PostgreSQL restore are not guaranteed atomic; preserve a pre-restore database snapshot and rehearse operator recovery.
-10. Repeat S3 PUT/HEAD/GET/delete against an isolated MinIO or equivalent service that verifies actual SigV4 signatures. The repository HTTP fixture checks protocol shape but is not an independent S3 implementation.
+9. Repeat database restores against separate disposable PostgreSQL/MySQL sources with deterministic row counts and content hashes. Exercise wrong credentials and interruption. PostgreSQL restores run in a single transaction, so an interrupted or failed restore rolls back. MySQL SQL replay is **not** atomic because DDL commits implicitly. Preserve a pre-restore snapshot before any MySQL restore and rehearse operator recovery.
+10. Repeat S3 PUT/HEAD/GET/delete against an isolated MinIO or equivalent service that verifies actual SigV4 signatures. The repository HTTP fixture checks protocol shape but is not an independent S3 implementation. Steps 9 and 10 are automated by the integration suite below.
+
+## Automated disposable integration suite
+
+`scripts/backup-integration.sh` starts real servers in loopback-only containers with data on tmpfs:
+
+| Service | Image (pinned by digest in the script) | Role |
+| --- | --- | --- |
+| SeaweedFS 4.58 S3 gateway | `chrislusf/seaweedfs:4.58` | S3-compatible store that enforces SigV4. Used because public MinIO images are no longer pullable from Docker Hub or quay.io. |
+| PostgreSQL 16 (CI) or 17 (`CLOUDDECK_IT_PG_MAJOR=17`) | `postgres:16` / `postgres:17` | Source and sibling databases owned by a non-superuser role |
+| MySQL 8.4 | `mysql:8.4` | Source and sibling databases. The account holds only database-level grants and connects over TLS (`sslMode: require`). |
+
+Every credential (S3 keys, database passwords, two backup encryption keys) is generated with `openssl rand` per run. Credentials are written to 0600 files and passed through `--env-file` or stdin, never through command-line arguments. In GitHub Actions they are also registered with `::add-mask::`. `down` removes the containers and credential state, then fails if any container remains.
+
+```sh
+scripts/backup-integration.sh all   # up, test, then down (down always runs)
+# or step by step: up / test / down
+```
+
+`test` runs `go test -tags integration -race -run '^TestIntegration'` in `services/agent`. The suite fails, rather than skips, when the infrastructure is missing. It refuses any S3 endpoint other than `127.0.0.1`. The host needs `pg_dump`, `pg_restore` and `psql` matching the PostgreSQL major version, plus the Oracle MySQL client (`mysql`, `mysqldump`). The MariaDB client lacks `--ssl-mode`. Point the agent at non-default tools with `CLOUDDECK_PG_DUMP_BIN`, `CLOUDDECK_PG_RESTORE_BIN`, `CLOUDDECK_MYSQL_BIN`, `CLOUDDECK_MYSQLDUMP_BIN` and, for the test's own queries, `CLOUDDECK_IT_PSQL_BIN`.
+
+Covered scenarios:
+
+- **S3:** SigV4-authenticated encrypted upload, HEAD metadata verification and GET. The stored ciphertext is format 2, contains no plaintext and matches the reported size and cipher checksum. Decrypted content matches the source byte for byte. Further checks:
+  - wrong secret and unknown access key (upload, download and delete all return HTTP 403 with no leftovers)
+  - missing object
+  - ciphertext with a flipped byte, with and without recomputed metadata, and truncated ciphertext
+  - wrong plaintext-checksum metadata
+  - key rotation: historical-key recovery, refusal when that key is missing, and refusal of a wrong historical key
+  - upload cut mid-body by a TCP fault proxy
+  - redirect refusal
+  - removal of an object that fails HEAD verification
+  - prefix-scoped and traversal-safe deletion
+
+  Each test bucket must be deletable at the end, which proves no object leaked. The suite first confirms that the server refuses to delete a non-empty bucket.
+- **PostgreSQL and MySQL:** 5,000 deterministic fixture rows, 1,500 ledger rows with a foreign key, and 25 audit rows, compared by per-table counts and MD5 content hashes. Each engine is checked for:
+  - wrong-credential backup and restore
+  - a backup interrupted by a held table lock
+  - checksum mismatch for S3 and local backups
+  - invalid archives (not gzip, traversal entry, extra entry, corrupt dump)
+  - a restore refused when the historical key is missing
+  - S3 and local restore after key rotation
+  - a restore interrupted by a held lock
+  - an unchanged sibling database throughout
+  - no staging leftovers after every step
+
+## Findings from real infrastructure
+
+- **Unverified S3 objects were left behind (fixed).** When a PUT succeeded but HEAD verification failed, or the connection broke after the request was sent, the object stayed in the bucket. The API marked the backup as failed and never tracked the object. The agent now issues a scoped best-effort DELETE and says so in the error if the cleanup fails.
+- **Interrupted PostgreSQL restores were destructive (fixed).** Without a transaction, `pg_restore --clean` had already dropped tables when it was killed. The test reproduced `relation "recovery_audit" does not exist` after interruption. Restores now use `--single-transaction`, and the same interruption leaves the database unchanged.
+- **PostgreSQL client/server versions must match.** `pg_restore` 17 and later emits `SET transaction_timeout`, which a PostgreSQL 16 server rejects under `--exit-on-error`, so every restore fails. Older `pg_dump` refuses newer servers. Install client tools of the server's major version and point `CLOUDDECK_PG_*_BIN` at them.
+- **MySQL `sslMode: disable` cannot authenticate default MySQL 8.4 accounts.** `caching_sha2_password` refuses unencrypted connections without RSA key exchange (`ERROR 2061`). Use `require`. The agent deliberately does not request the server's public key over an unauthenticated channel.
+- **Interrupted MySQL restores are not atomic.** The suite verifies that an interrupted restore is reported as a failure, not as success. In the recorded runs the blocked statement had not yet changed data, but implicit DDL commits mean a later interruption can leave a partly restored database.
+- **Least-privilege MySQL works.** `mysqldump --single-transaction --routines --events` and the restore succeeded with only database-level grants: `SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES, CREATE VIEW, SHOW VIEW, TRIGGER, EVENT, LOCK TABLES, CREATE ROUTINE, ALTER ROUTINE, EXECUTE`.
+
+## Limits of the automated suite
+
+The suite targets one SeaweedFS node, not AWS S3, MinIO or a replicated store. It uses plain HTTP on loopback, which production validation allows only for loopback. S3 TLS, virtual-hosted addressing, multipart uploads, object lock, versioning and lifecycle rules are not exercised. PostgreSQL TLS and retention cleanup through the API worker are also not exercised. The API, BullMQ worker and WebSocket command path are bypassed: tests call agent functions directly. Datasets are small, so durations are not RPO/RTO or throughput figures. Passing these tests does not establish production readiness.
 
 ## Measurement record
 

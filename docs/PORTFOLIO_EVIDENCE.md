@@ -60,8 +60,8 @@ Required environment variables: `CLOUDDECK_PG_REHEARSAL_PORT` and `CLOUDDECK_PG_
 ## Remaining gates and limitations
 
 - Final-head CI must be checked before delivery; the local browser and measurement results below are already recorded.
-- Independent MinIO/S3 SigV4 verification, actual S3 recovery/retention/interruption: not verified. Local Docker access is denied, sudo requires a password, and the attempted official MinIO binary download returned HTTP 410. HTTP S3 fixtures are not an independent S3 implementation.
-- MySQL consistency/recovery, real Docker/systemd/volume operations, disposable Linux VM pairing and real deployment activation/rollback: not verified in this session.
+- Independent S3 SigV4 verification, S3 recovery and interruption, and MySQL recovery: verified at agent level against disposable real servers (see the December 16 section below). S3 retention through the API worker, TLS object storage, AWS S3/MinIO themselves and multipart uploads: not verified.
+- Real Docker/systemd/volume operations, disposable Linux VM pairing and real deployment activation/rollback: not verified in this session.
 - Active worker crash recovery, Redis interruption and full control-plane DR: incomplete. Queued-only reconciliation does not recover all active states; backup/restore rows can remain running after API loss. See [recovery runbook](RECOVERY_RUNBOOK.md).
 - Log/terminal tickets remain process-local and require HTTP/upgrade affinity. Redis routing tests do not establish arbitrary load-balancer behavior or fault-tolerant Pub/Sub replay. Metrics are database-persisted, not a distributed browser push stream.
 - Physical mobile-device checks, signing and store readiness: not verified. Android and unsigned iOS builds are packaging evidence only.
@@ -80,3 +80,25 @@ At clean source `2ae580f6bbefabc2b8427d1df90707af6d76cf72`, [raw measurements](e
 CI [46050085841](https://github.com/The-Null-Catchers/CloudDeck/actions/runs/46050085841) at source `95ff51f7e902d7cb066b915c90184327448af2b7` passed Node, agent and E2E. Flutter analysis and all **10 tests** passed; APK packaging failed on Maven Central **HTTP 429** while fetching Kotlin artifacts. The subsequent CI change pins Ubuntu 24.04 and JDK 17 and caches Gradle dependencies. This does not hide the network failure or relax any tests; verify final packaging independently.
 
 Final restore review added a repeated read-only-directory restoration regression: cleanup now removes the preserved read-only previous tree without following links, and explicitly reports cleanup failure after activation. Go test/race/build were rerun successfully after this fix.
+
+## December 16 disposable S3, PostgreSQL and MySQL integration
+
+Branch `test/backup-integration-infra`, based on main `8afdd6be687d0c96bccabc7b66ed1aed26fea6c2`. Local host: Linux `7.3.6-17-omarchy`, Intel Core i5-1035G1, 8 logical CPUs, ~15 GiB RAM, rootless Podman 6.2.1 (Docker socket access is denied to this user). Go 1.23.12, host `pg_dump`/`pg_restore`/`psql` 18.7 against a PostgreSQL 17 container (`CLOUDDECK_IT_PG_MAJOR=17`), Oracle MySQL 8.4.13 client tools against MySQL 8.4, SeaweedFS 4.58 as the S3 server. Public MinIO images could not be pulled: `docker.io/minio/minio` returned access denied and `quay.io/minio/minio` returned unauthorized.
+
+`CLOUDDECK_IT_PG_MAJOR=17 scripts/backup-integration.sh all` passed with 45 tests and subtests, 0 failures, in 74 s wall time including container start-up. Afterwards no `clouddeck-it-*` containers and no credential state remained. Scanning the run log for credential-shaped strings found no matches. Representative timings from that run, on 5,000 + 1,500 + 25 synthetic rows (not RPO/RTO):
+
+| Engine | Backup to S3 | Restore from S3 | Restore from local | Encrypted object |
+| --- | --- | --- | --- | --- |
+| PostgreSQL 17 | 1.181 s | 308 ms | 325 ms | 135,792 bytes |
+| MySQL 8.4 | 1.106 s | 684 ms | 924 ms | 148,657 bytes |
+
+Restored per-table counts and MD5 content hashes matched the pre-backup fingerprint exactly. The sibling database fingerprint was unchanged throughout.
+
+Each production fix was checked by reverting it and rerunning the affected test against the same servers:
+
+- Without the S3 cleanup, `TestIntegrationS3VerificationFailureRemovesUploadedObject` saw 1 PUT and 0 DELETE, and the bucket-leak check returned HTTP 409 (bucket not empty).
+- Without `--single-transaction`, the interrupted PostgreSQL restore left the database missing `recovery_audit`.
+
+Both tests pass with the fixes. Further findings (PostgreSQL client/server version skew, MySQL `sslMode: disable` versus `caching_sha2_password`, non-atomic MySQL replay) and the suite's limits are in the [recovery runbook](RECOVERY_RUNBOOK.md#findings-from-real-infrastructure).
+
+Other local checks at this branch: Go `test`, `test -race`, `build` and `vet`, with and without `-tags integration`; npm lint, typecheck, migrations, 79 API tests, 2 browser-client tests and the production build, against disposable PostgreSQL 17 and Redis 7 on Node 26.15.0 (CI uses Node 22). Flutter is not installed locally, so mobile checks rely on CI. The `backup-integration` CI job runs the same suite on ubuntu-24.04 with PostgreSQL 16 and the runner's native client tools. The PR records its exact-head CI result.

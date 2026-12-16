@@ -138,6 +138,9 @@ func restoreDatabase(ctx context.Context,payload databaseRestorePayload)error{
    "--dbname",payload.DatabaseName,
    "--clean",
    "--if-exists",
+   // One transaction: an interrupted or failed restore rolls back instead of
+   // leaving a half-dropped database behind.
+   "--single-transaction",
    "--no-owner",
    "--no-privileges",
    "--exit-on-error",

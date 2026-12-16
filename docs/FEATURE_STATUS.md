@@ -79,7 +79,7 @@ The core platform is functional. Remaining work is mostly release hardening and 
 - End-to-end browser tests for critical operator flows.
 - Broader API integration coverage for concurrency and failure modes; cross-workspace isolation coverage now protects the highest-value organization-scoped surfaces.
 - Production observability for the CloudDeck control plane itself (structured metrics/traces, queue dashboards, SLOs).
-- Validate encrypted backup restore against a disposable Linux host and S3-compatible object store, including key rotation and corrupted-ciphertext failure cases.
+- Validate encrypted backup restore end to end through the API, worker and a paired disposable Linux host. Agent-level recovery against a real S3-compatible store (SeaweedFS), PostgreSQL and MySQL, covering key rotation, corrupted ciphertext, wrong credentials and interruption, is now covered by the `backup-integration` job. See the [recovery runbook](RECOVERY_RUNBOOK.md#automated-disposable-integration-suite).
 - Deployment rollout policies beyond the current single-target activation model (for example canary/blue-green orchestration where appropriate).
 - Mobile release signing/store automation and broader feature parity with the web console.
 - Additional multi-instance/load testing for agent routing, terminal routing, and concurrent deployments.
@@ -96,4 +96,4 @@ The core platform is functional. Remaining work is mostly release hardening and 
 
 ## Verified scope versus release readiness
 
-Implementation does not imply full operational verification. See [current evidence](PORTFOLIO_EVIDENCE.md) for exact revisions, the six-image gallery, PostgreSQL rehearsal and local test counts. Real S3/MySQL recovery, Docker/systemd/deployment lab operations, distributed fault recovery, physical devices and production benchmarks remain open. Local browser/core session tests and CI packaging must be read separately. Log/terminal ticket issuance and upgrade currently need replica affinity.
+Implementation does not imply full operational verification. See [current evidence](PORTFOLIO_EVIDENCE.md) for exact revisions, the six-image gallery, PostgreSQL rehearsal and local test counts. Agent-level S3/PostgreSQL/MySQL recovery is verified against disposable real servers; API-driven recovery, retention against real storage, Docker/systemd/deployment lab operations, distributed fault recovery, physical devices and production benchmarks remain open. Local browser/core session tests and CI packaging must be read separately. Log/terminal ticket issuance and upgrade currently need replica affinity.
