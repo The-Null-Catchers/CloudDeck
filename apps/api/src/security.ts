@@ -34,6 +34,7 @@ export async function membership(userId: string, orgId: string, permission: stri
   if(result.rows[0].demo && !permission.endsWith('.read'))throw Object.assign(new Error('Synthetic demo workspaces are read-only'),{statusCode:403});
   return role;
 }
-export async function audit(orgId: string | null, actorId: string | null, action: string, resourceType: string, resourceId: string | null, ip: string, metadata: object = {}, db: Pick<pg.PoolClient,'query'> | typeof pool = pool) {
+// ip is null for system actors (scheduler, reconciler): the column is inet.
+export async function audit(orgId: string | null, actorId: string | null, action: string, resourceType: string, resourceId: string | null, ip: string | null, metadata: object = {}, db: Pick<pg.PoolClient,'query'> | typeof pool = pool) {
   await db.query('INSERT INTO audit_logs(organization_id,actor_id,action,resource_type,resource_id,ip,metadata) VALUES($1,$2,$3,$4,$5,$6,$7)', [orgId,actorId,action,resourceType,resourceId,ip,JSON.stringify(metadata)]);
 }

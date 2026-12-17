@@ -8,7 +8,7 @@ PR #84 stays open until maintainers review it. This list does not authorize merg
 - [ ] Run the screenshot flow repeatedly without retries hiding failures; test cold demo creation and reuse.
 - [ ] Rehearse installer/key validation and protected credential handling on a disposable Linux VM.
 - [ ] Run encrypted recovery and historical key rotation on a real lab filesystem; record permissions, failed-decrypt preservation and cleanup.
-- [ ] Verify S3 with an independent isolated SigV4 implementation, retention and interruption.
+- [ ] Verify S3 with an independent isolated SigV4 implementation, retention and interruption. *Progress: verified against SeaweedFS, agent-level and API-driven, including retention; AWS S3, MinIO and TLS storage remain.*
 - [ ] Rehearse PostgreSQL and MySQL consistency, wrong credentials and interrupted restore recovery.
 - [ ] Test actual Docker/systemd boundaries and container lifecycle authorization.
 - [ ] Test successful/failed/cancelled deployments, activation rollback, worker crash, agent loss and Redis outage.

@@ -101,19 +101,140 @@ async function backupJob(jobId:string){
   return result.rows[0];
 }
 
-type BackupTrigger={actorId:string|null;ip:string;trigger:'manual'|'schedule'};
+type BackupTrigger={actorId:string|null;ip:string|null;trigger:'manual'|'schedule'};
+
+/** Longest wait for an agent backup or restore command. */
+export const BACKUP_COMMAND_TIMEOUT_MS=30*60_000;
+const RETENTION_DELETE_TIMEOUT_MS=60_000;
+/**
+ * A running row older than this can no longer be completed by any API process:
+ * the process that issued the command has either timed out (and recorded the
+ * failure itself) or is gone. Only such rows are reconciled.
+ */
+export const STALE_OPERATION_MS=BACKUP_COMMAND_TIMEOUT_MS+5*60_000;
+export const STALE_EXPIRING_MS=RETENTION_DELETE_TIMEOUT_MS+5*60_000;
+const INTERRUPTED_BACKUP='Interrupted: the control plane stopped tracking this backup before it was verified';
+const INTERRUPTED_RESTORE='Interrupted: the control plane stopped tracking this restore; verify the target before relying on it';
+
+/**
+ * Fails backup/restore rows abandoned by a crashed or restarted API process and
+ * returns interrupted retention deletions to 'successful' so they are retried.
+ * Abandoned work is never reported as successful.
+ */
+export async function reconcileStaleBackupOperations(now=new Date()){
+  const operationCutoff=new Date(now.getTime()-STALE_OPERATION_MS);
+  const expiringCutoff=new Date(now.getTime()-STALE_EXPIRING_MS);
+  return transaction(async db=>{
+    const backups=await db.query(
+      `UPDATE backups b SET status='failed',error=$2,finished_at=$3
+       FROM backup_jobs j
+       WHERE b.job_id=j.id AND b.status='running' AND b.started_at<$1
+       RETURNING b.id,b.job_id,j.organization_id`,
+      [operationCutoff,INTERRUPTED_BACKUP,now]
+    );
+    for(const row of backups.rows as Array<{id:string;job_id:string;organization_id:string}>){
+      await audit(row.organization_id,null,'backup.run.interrupted','backup',row.id,null,{jobId:row.job_id,actor:'reconciler',error:INTERRUPTED_BACKUP},db);
+    }
+    const restores=await db.query(
+      `UPDATE backup_restores r SET status='failed',error=$2,finished_at=$3
+       FROM backup_jobs j
+       WHERE r.job_id=j.id AND r.status='running' AND r.started_at<$1
+       RETURNING r.id,r.backup_id,r.job_id,j.organization_id`,
+      [operationCutoff,INTERRUPTED_RESTORE,now]
+    );
+    for(const row of restores.rows as Array<{id:string;backup_id:string;job_id:string;organization_id:string}>){
+      await audit(row.organization_id,null,'backup.restore.interrupted','backup_restore',row.id,null,{backupId:row.backup_id,jobId:row.job_id,actor:'reconciler',error:INTERRUPTED_RESTORE},db);
+    }
+    const expiring=await db.query(
+      `UPDATE backups b SET status='successful',expiring_since=NULL
+       FROM backup_jobs j
+       WHERE b.job_id=j.id AND b.status='expiring' AND b.expiring_since<$1
+       RETURNING b.id,b.job_id,j.organization_id`,
+      [expiringCutoff]
+    );
+    for(const row of expiring.rows as Array<{id:string;job_id:string;organization_id:string}>){
+      await audit(row.organization_id,null,'backup.retention.interrupted','backup',row.id,null,{jobId:row.job_id,actor:'reconciler'},db);
+    }
+    return {backups:backups.rowCount??0,restores:restores.rowCount??0,expiring:expiring.rowCount??0};
+  });
+}
+
+type RetentionJob={id:string;organization_id:string;server_id:string;target_type:string;retention_count:number};
+
+/**
+ * Removes verified backups beyond the job's retention count. Each archive is
+ * marked 'expiring' first, which blocks new restores of it; backups with a
+ * restore in progress are skipped. Failed deletions return to 'successful' and
+ * are retried after the next successful run. Every outcome is audited.
+ */
+export async function applyBackupRetention(job:RetentionJob,s3:z.infer<typeof s3Secret>|undefined){
+  const stale=await pool.query(
+    `SELECT id,storage_key
+     FROM backups
+     WHERE job_id=$1 AND status='successful' AND storage_key IS NOT NULL
+     ORDER BY created_at DESC
+     OFFSET $2`,
+    [job.id,job.retention_count]
+  );
+  const outcome={deleted:0,failed:0,skipped:0};
+  for(const row of stale.rows as Array<{id:string;storage_key:string}>){
+    const claimed=await transaction(async db=>{
+      await db.query('SELECT id FROM backup_jobs WHERE id=$1 FOR UPDATE',[job.id]);
+      const restoring=await db.query("SELECT id FROM backup_restores WHERE backup_id=$1 AND status='running' LIMIT 1",[row.id]);
+      if(restoring.rowCount){
+        await audit(job.organization_id,null,'backup.retention.skipped','backup',row.id,null,{jobId:job.id,actor:'retention',reason:'restore in progress'},db);
+        return false;
+      }
+      const updated=await db.query(
+        "UPDATE backups SET status='expiring',expiring_since=now() WHERE id=$1 AND status='successful'",
+        [row.id]
+      );
+      return Boolean(updated.rowCount);
+    });
+    if(!claimed){outcome.skipped++;continue;}
+    try{
+      if(job.target_type==='s3'){
+        if(!s3)throw new Error('S3 backup target secret is missing');
+        await sendAgentCommand(job.server_id,'backup.deleteS3',{storageKey:row.storage_key,s3},RETENTION_DELETE_TIMEOUT_MS);
+      }else{
+        await sendAgentCommand(job.server_id,'backup.deleteLocal',{storageKey:row.storage_key},RETENTION_DELETE_TIMEOUT_MS);
+      }
+      await transaction(async db=>{
+        await db.query("DELETE FROM backups WHERE id=$1 AND status='expiring'",[row.id]);
+        await audit(job.organization_id,null,'backup.retention.deleted','backup',row.id,null,{jobId:job.id,actor:'retention',storageKey:row.storage_key,targetType:job.target_type},db);
+      });
+      outcome.deleted++;
+    }catch(error){
+      const message=(error instanceof Error?error.message:'Retention deletion failed').slice(0,500);
+      await transaction(async db=>{
+        await db.query("UPDATE backups SET status='successful',expiring_since=NULL WHERE id=$1 AND status='expiring'",[row.id]);
+        await audit(job.organization_id,null,'backup.retention.failed','backup',row.id,null,{jobId:job.id,actor:'retention',storageKey:row.storage_key,error:message},db);
+      });
+      outcome.failed++;
+    }
+  }
+  return outcome;
+}
+
+async function auditSkippedRun(job:{id:string;organization_id:string},trigger:BackupTrigger,reason:string){
+  if(trigger.trigger!=='schedule')return;
+  await audit(job.organization_id,null,'backup.run.skipped','backup_job',job.id,null,{actor:'scheduler',reason});
+}
 
 export async function executeBackupJob(jobId:string,trigger:BackupTrigger){
   const job=await backupJob(jobId);
   if(!job.enabled)throw Object.assign(new Error('Backup job is disabled'),{statusCode:409});
-  if(job.server_status!=='online')throw Object.assign(new Error('Backup server is offline'),{statusCode:503});
+  if(job.server_status!=='online'){
+    await auditSkippedRun(job,trigger,'server offline');
+    throw Object.assign(new Error('Backup server is offline'),{statusCode:503});
+  }
 
   let created:{id:string;job_id:string;status:string;started_at:string;created_at:string};
   try{
     created=await transaction(async db=>{
       await db.query('SELECT id FROM backup_jobs WHERE id=$1 FOR UPDATE',[jobId]);
       const restoring=await db.query("SELECT id FROM backup_restores WHERE job_id=$1 AND status='running' LIMIT 1",[jobId]);
-      if(restoring.rowCount)throw Object.assign(new Error('Backup job is currently restoring'),{statusCode:409});
+      if(restoring.rowCount)throw Object.assign(new Error('Backup job is currently restoring'),{statusCode:409,skipReason:'restore in progress'});
       const result=await db.query(
         `INSERT INTO backups(job_id,status,started_at,triggered_by)
          VALUES($1,'running',now(),$2)
@@ -126,7 +247,12 @@ export async function executeBackupJob(jobId:string,trigger:BackupTrigger){
       return result.rows[0];
     });
   }catch(error){
-    if((error as {code?:string})?.code==='23505')throw Object.assign(new Error('Backup job is already running'),{statusCode:409});
+    if((error as {code?:string})?.code==='23505'){
+      await auditSkippedRun(job,trigger,'already running');
+      throw Object.assign(new Error('Backup job is already running'),{statusCode:409});
+    }
+    const skipReason=(error as {skipReason?:string})?.skipReason;
+    if(skipReason)await auditSkippedRun(job,trigger,skipReason);
     throw error;
   }
 
@@ -160,13 +286,13 @@ export async function executeBackupJob(jobId:string,trigger:BackupTrigger){
       targetType:job.target_type,
       database,
       s3
-    },30*60_000);
+    },BACKUP_COMMAND_TIMEOUT_MS);
     const result=runResult.parse(raw);
     const completed=await transaction(async db=>{
       const updated=await db.query(
         `UPDATE backups
          SET status='successful',size_bytes=$2,verified_at=now(),finished_at=now(),storage_key=$3,sha256=$4,
-             manifest=jsonb_build_object('entryCount',$5,'verification',CASE WHEN $6='s3' THEN 'archive-read+sha256+s3-head' ELSE 'archive-read+sha256' END,'encryption',$7::jsonb)
+             manifest=jsonb_build_object('entryCount',$5::integer,'verification',CASE WHEN $6::text='s3' THEN 'archive-read+sha256+s3-head' ELSE 'archive-read+sha256' END,'encryption',$7::jsonb)
          WHERE id=$1 AND status='running'
          RETURNING id,job_id,status,size_bytes,verified_at,started_at,finished_at,storage_key,sha256,manifest,created_at`,
         [created.id,result.sizeBytes,result.storageKey,result.sha256,result.entryCount,job.target_type,JSON.stringify(result.encryption)]
@@ -177,25 +303,7 @@ export async function executeBackupJob(jobId:string,trigger:BackupTrigger){
       },db);
       return updated.rows[0];
     });
-    const stale=await pool.query(
-      `SELECT id,storage_key
-       FROM backups
-       WHERE job_id=$1 AND status='successful' AND storage_key IS NOT NULL
-       ORDER BY created_at DESC
-       OFFSET $2`,
-      [jobId,job.retention_count]
-    );
-    for(const row of stale.rows as Array<{id:string;storage_key:string}>){
-      try{
-        if(job.target_type==='s3'){
-          if(!s3)throw new Error('S3 backup target secret is missing');
-          await sendAgentCommand(job.server_id,'backup.deleteS3',{storageKey:row.storage_key,s3},60_000);
-        }else{
-          await sendAgentCommand(job.server_id,'backup.deleteLocal',{storageKey:row.storage_key});
-        }
-        await pool.query('DELETE FROM backups WHERE id=$1',[row.id]);
-      }catch(error){void error}
-    }
+    await applyBackupRetention(job,s3);
     return completed;
   }catch(error){
     const message=(error instanceof Error?error.message:'Backup failed').slice(0,500);
@@ -338,6 +446,10 @@ export async function backupRoutes(app:FastifyInstance){
         await db.query('SELECT id FROM backup_jobs WHERE id=$1 FOR UPDATE',[item.job_id]);
         const runningBackup=await db.query("SELECT id FROM backups WHERE job_id=$1 AND status='running' LIMIT 1",[item.job_id]);
         if(runningBackup.rowCount)throw Object.assign(new Error('Backup job is currently running'),{statusCode:409});
+        // Re-checked under the job lock that retention also takes, so a backup
+        // cannot be restored while its archive is being deleted.
+        const current=await db.query("SELECT 1 FROM backups WHERE id=$1 AND status='successful'",[backupId]);
+        if(!current.rowCount)throw Object.assign(new Error('Only verified successful backups can be restored'),{statusCode:409});
         const created=await db.query(
           `INSERT INTO backup_restores(backup_id,job_id,status,requested_by)
            VALUES($1,$2,'running',$3)
@@ -387,7 +499,7 @@ export async function backupRoutes(app:FastifyInstance){
           expectedSha256:item.sha256,
           database,
           s3
-        },30*60_000);
+        },BACKUP_COMMAND_TIMEOUT_MS);
       }else if(item.kind==='directory'||item.kind==='docker_volume'){
         raw=await sendAgentCommand(item.server_id,'backup.restoreFilesystem',{
           backupId:item.id,
@@ -397,7 +509,7 @@ export async function backupRoutes(app:FastifyInstance){
           storageKey:item.storage_key,
           expectedSha256:item.sha256,
           s3
-        },30*60_000);
+        },BACKUP_COMMAND_TIMEOUT_MS);
       }else{
         throw new Error('Unsupported backup kind for restore');
       }
@@ -441,6 +553,12 @@ export async function backupRoutes(app:FastifyInstance){
     void body;
     const job=await backupJob(jobId);
     await membership(userId,job.organization_id,'backup.manage');
+    const busy=await pool.query(
+      `SELECT 1 FROM backups WHERE job_id=$1 AND status IN ('running','expiring')
+       UNION ALL SELECT 1 FROM backup_restores WHERE job_id=$1 AND status='running' LIMIT 1`,
+      [jobId]
+    );
+    if(busy.rowCount)throw Object.assign(new Error('Backup job has a backup, restore or retention deletion in progress'),{statusCode:409});
     const stored=await pool.query(
       `SELECT id,storage_key FROM backups WHERE job_id=$1 AND storage_key IS NOT NULL ORDER BY created_at ASC`,
       [jobId]

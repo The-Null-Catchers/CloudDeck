@@ -2,7 +2,8 @@
 # Disposable backup/restore integration infrastructure for the CloudDeck agent.
 #
 #   scripts/backup-integration.sh up     start S3 (SeaweedFS), PostgreSQL and MySQL
-#   scripts/backup-integration.sh test   run the Go integration suite against them
+#   scripts/backup-integration.sh test   run the Go agent suite, then the API workflow
+#                                        suite (real API + real agent binary)
 #   scripts/backup-integration.sh down   remove containers and the credential state
 #   scripts/backup-integration.sh all    up + test + down (down always runs)
 #
@@ -65,10 +66,12 @@ up() {
   local s3_access="GKIT$(secret 10)" s3_secret="$(secret 24)"
   local pg_admin="$(secret 24)" pg_app="$(secret 24)"
   local mysql_root="$(secret 24)" mysql_app="$(secret 24)"
-  local key_v1 key_v2
+  local control_db="$(secret 24)" jwt_secret="$(secret 32)"
+  local key_v1 key_v2 master_key
   key_v1="$(openssl rand -base64 32)"
   key_v2="$(openssl rand -base64 32)"
-  for value in "$s3_access" "$s3_secret" "$pg_admin" "$pg_app" "$mysql_root" "$mysql_app" "$key_v1" "$key_v2"; do mask "$value"; done
+  master_key="$(openssl rand -base64 32)"
+  for value in "$s3_access" "$s3_secret" "$pg_admin" "$pg_app" "$mysql_root" "$mysql_app" "$key_v1" "$key_v2" "$control_db" "$jwt_secret" "$master_key"; do mask "$value"; done
 
   # SeaweedFS reads its admin identity from AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY.
   printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\n' "$s3_access" "$s3_secret" >"$STATE/s3.env"
@@ -94,7 +97,13 @@ up() {
 CREATE ROLE clouddeck_it LOGIN PASSWORD '$pg_app';
 CREATE DATABASE clouddeck_it_source OWNER clouddeck_it;
 CREATE DATABASE clouddeck_it_sibling OWNER clouddeck_it;
+-- The control plane gets its own role: the agent's database credentials can
+-- never read CloudDeck's own state.
+CREATE ROLE clouddeck_control LOGIN PASSWORD '$control_db';
+CREATE DATABASE clouddeck_control OWNER clouddeck_control;
 SQL
+  # Bucket for the API workflow suite; the agent suite creates its own buckets.
+  echo "s3.bucket.create -name clouddeck-e2e" | "$ENGINE" exec -i "$NAME-s3" weed shell -master=localhost:9333 >/dev/null
   # Least privilege for mysqldump --single-transaction --routines --events and
   # for replaying the dump; no global privileges are granted.
   "$ENGINE" exec -i "$NAME-mysql" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot' <<SQL
@@ -117,6 +126,10 @@ CLOUDDECK_IT_MYSQL_PORT=$MYSQL_PORT
 CLOUDDECK_IT_MYSQL_PASSWORD=$mysql_app
 CLOUDDECK_IT_KEY_V1=$key_v1
 CLOUDDECK_IT_KEY_V2=$key_v2
+CLOUDDECK_IT_E2E_BUCKET=clouddeck-e2e
+CLOUDDECK_IT_CONTROL_DATABASE_URL=postgres://clouddeck_control:$control_db@127.0.0.1:$PG_PORT/clouddeck_control
+CLOUDDECK_IT_JWT_SECRET=$jwt_secret
+CLOUDDECK_IT_MASTER_KEY=$master_key
 ENV
   rm -f "$STATE/s3.env" "$STATE/postgres.env" "$STATE/mysql.env"
   echo "Disposable backup infrastructure is ready ($ENGINE): S3 127.0.0.1:$S3_PORT, PostgreSQL 127.0.0.1:$PG_PORT, MySQL 127.0.0.1:$MYSQL_PORT"
@@ -128,8 +141,14 @@ run_tests() {
   # shellcheck disable=SC1091
   . "$STATE/test.env"
   set +a
-  cd "$ROOT/services/agent"
-  go test -tags integration -race -count=1 -timeout 15m -run '^TestIntegration' -v ./...
+  (cd "$ROOT/services/agent" && go test -tags integration -race -count=1 -timeout 15m -run '^TestIntegration' -v ./...)
+
+  # API workflow suite: migrate the disposable control-plane database, build the
+  # real agent binary and drive it through the HTTP API.
+  go build -C "$ROOT/services/agent" -o "$STATE/clouddeck-agent" .
+  (cd "$ROOT" && DATABASE_URL="$CLOUDDECK_IT_CONTROL_DATABASE_URL" npm run --silent migrate -w @clouddeck/api >/dev/null)
+  (cd "$ROOT/apps/api" && CLOUDDECK_IT_AGENT_BIN="$STATE/clouddeck-agent" \
+    node --import tsx --test --test-concurrency=1 --test-timeout=600000 test/real-agent/*.test.ts)
 }
 
 down() {

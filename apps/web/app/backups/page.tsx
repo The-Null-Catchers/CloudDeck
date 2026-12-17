@@ -26,7 +26,7 @@ type BackupJob={
   latest_verified_at:string|null;latest_backup_created_at:string|null;
 };
 type BackupRow={
-  id:string;job_id:string;status:'pending'|'running'|'verifying'|'successful'|'failed';size_bytes:number|null;
+  id:string;job_id:string;status:'pending'|'running'|'verifying'|'successful'|'failed'|'expiring';size_bytes:number|null;
   verified_at:string|null;started_at:string|null;finished_at:string|null;storage_key:string|null;sha256:string|null;
   error:string|null;manifest:{entryCount?:number;verification?:string};created_at:string;
   latest_restore_id:string|null;latest_restore_status:'running'|'successful'|'failed'|null;latest_restore_started_at:string|null;
@@ -320,7 +320,7 @@ export default function BackupsPage(){
                 <strong>{bytes(item.size_bytes)}</strong>
                 <span>{when(item.created_at)}</span>
                 <code>{item.sha256?item.sha256.slice(0,16)+'…':'—'}</code>
-                <small>{item.status==='successful'?`${item.manifest?.entryCount??0} entries · verified`:item.error??'In progress'}{item.latest_restore_status?` · restore ${item.latest_restore_status}`:''}</small>
+                <small>{item.status==='successful'?`${item.manifest?.entryCount??0} entries · verified`:item.status==='expiring'?'Removing per retention policy':item.error??'In progress'}{item.latest_restore_status?` · restore ${item.latest_restore_status}`:''}</small>
                 {canManage&&item.status==='successful'&&<button className="compact" title="Restore this verified backup" onClick={()=>void restore(job,item)} disabled={busy!==null||job.server_status!=='online'||item.latest_restore_status==='running'}><RotateCcw size={14}/>{busy===`restore:${item.id}`?'Restoring…':'Restore'}</button>}
               </div>)}
               {!history[job.id]?.length&&<div className="deployment-empty">No backup runs yet.</div>}

@@ -93,6 +93,7 @@ func main() {
  if c.ServerID!=id || c.Credential==""{log.Fatal("credential belongs to a different server or is missing")}
  if len(os.Args)==2 && os.Args[1]=="--pair-only" {return}
  if len(os.Args)>1 {log.Fatal("unsupported argument")}
+ if removed,err:=cleanupStaleBackupStaging();err!=nil{log.Printf("backup staging cleanup failed: %v",err)}else if removed>0{log.Printf("removed %d stale backup staging entries left by an interrupted run",removed)}
  ws:=*endpoint
  if endpoint.Scheme=="https"{ws.Scheme="wss"}else{ws.Scheme="ws"}
  ws.Path="/api/v1/agent/connect/"+url.PathEscape(id)

@@ -10,6 +10,8 @@ Terms used in CloudDeck's backup, recovery and verification documents.
 
 **Disposable infrastructure** — Containers started for one test run, bound to `127.0.0.1`, with data on tmpfs and freshly generated synthetic credentials, then removed. See `scripts/backup-integration.sh`.
 
+**Expiring backup** — A verified backup that retention is deleting. It cannot be restored. If the deletion fails it returns to `successful` and is retried.
+
 **Format 2 (`CDBKENC2`)** — The current encrypted backup format: AES-256-GCM in 1 MiB authenticated chunks, with the key version in the header. S3 metadata labels it `aes-256-gcm-chunked-v2`.
 
 **HEAD verification** — After an S3 upload, the agent issues a signed HEAD request and checks size, plaintext checksum, cipher checksum, encryption format and key version. The backup is reported as successful only if every value matches. If any check fails, the agent deletes the uploaded object.
@@ -22,12 +24,20 @@ Terms used in CloudDeck's backup, recovery and verification documents.
 
 **Plaintext checksum** — SHA-256 of the unencrypted `.tar.gz` archive, stored as `x-amz-meta-clouddeck-sha256` and in the manifest. It is verified again after decryption and before a restore touches its target.
 
+**Reconciler** — The step at the start of each backup scheduler tick that fails abandoned `running` backups and restores (older than the command timeout plus grace) and retries stale `expiring` deletions. See ADR 0001.
+
 **Restore target** — The database (or directory) a restore writes into. The API restores a database backup into the database it was taken from. Integration tests confirm that a sibling database on the same server is not modified.
+
+**Retention** — Keeping only the newest *retention count* successful backups of a job. It runs after each successful run. Failed runs are never counted or deleted.
 
 **Scoped deletion** — S3 deletion that only accepts object keys under the configured prefix and ending in a valid backup file name, so one target's credentials cannot remove another prefix's backups through CloudDeck.
 
 **SigV4** — AWS Signature Version 4, the request-signing scheme the agent implements for S3-compatible storage. The integration suite verifies it against a server that actually checks signatures.
 
 **Staging directory** — `CLOUDDECK_BACKUP_DIR`. Temporary dumps, ciphertext and downloads are written here and removed on success and on failure; only retained local backups remain.
+
+**Skipped run** — A due scheduled run that did not start because the server was offline, the job was already running or a restore was in progress. It is audited as `backup.run.skipped`, and no backup row is created.
+
+**Stale operation** — A backup or restore row still `running` after `STALE_OPERATION_MS` (35 minutes). No API process can still complete it, so the reconciler marks it failed.
 
 **Synthetic data** — Deterministic generated rows and files used for verification. No production or customer data is used in tests or evidence.
