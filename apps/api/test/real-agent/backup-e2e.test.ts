@@ -30,6 +30,8 @@ const env = {
   pgPort: Number(required('CLOUDDECK_IT_PG_PORT')),
   pgPassword: required('CLOUDDECK_IT_PG_PASSWORD'),
   keyV1: required('CLOUDDECK_IT_KEY_V1'),
+  mysqlPort: Number(required('CLOUDDECK_IT_MYSQL_PORT')),
+  mysqlPassword: required('CLOUDDECK_IT_MYSQL_PASSWORD'),
 };
 if (new URL(env.s3Endpoint).hostname !== '127.0.0.1') throw new Error('The workflow suite only targets loopback S3');
 // The API reads these at import time, so they are set before importing it.
@@ -78,6 +80,15 @@ async function sql(statement: string) {
 }
 const fingerprint = () => sql(`SELECT count(*)||':'||md5(string_agg(id||'|'||label,',' ORDER BY id)) FROM e2e_fixture`);
 
+const mysqlDefaults = join(work, 'mysql.cnf');
+writeFileSync(mysqlDefaults, `[client]\npassword="${env.mysqlPassword.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"\n`, {mode: 0o600});
+const mysqlBin = process.env.CLOUDDECK_MYSQL_BIN || '/usr/bin/mysql';
+async function mysql(database: string, statement: string) {
+  const {stdout} = await run(mysqlBin, [`--defaults-extra-file=${mysqlDefaults}`, '-h127.0.0.1', `-P${env.mysqlPort}`, '-uclouddeck_it', '--ssl-mode=REQUIRED', '-N', '-B', `--database=${database}`, '-e', statement]);
+  return stdout.trim();
+}
+const mysqlFingerprint = (database: string) => mysql(database, `SELECT CONCAT(COUNT(*),':',MD5(GROUP_CONCAT(CONCAT_WS('|',id,label) ORDER BY id SEPARATOR ','))) FROM e2e_parent`);
+
 // ---- real agent process -------------------------------------------------------
 function startAgent(apiUrl: string, serverId: string, pairingToken?: string) {
   const agentEnv: Record<string, string> = {
@@ -89,7 +100,7 @@ function startAgent(apiUrl: string, serverId: string, pairingToken?: string) {
     CLOUDDECK_BACKUP_ENCRYPTION_KEY: env.keyV1,
     CLOUDDECK_BACKUP_ENCRYPTION_KEY_VERSION: '1',
   };
-  for (const name of ['CLOUDDECK_PG_DUMP_BIN', 'CLOUDDECK_PG_RESTORE_BIN']) if (process.env[name]) agentEnv[name] = process.env[name]!;
+  for (const name of ['CLOUDDECK_PG_DUMP_BIN', 'CLOUDDECK_PG_RESTORE_BIN', 'CLOUDDECK_MYSQL_BIN', 'CLOUDDECK_MYSQLDUMP_BIN']) if (process.env[name]) agentEnv[name] = process.env[name]!;
   if (pairingToken) agentEnv.CLOUDDECK_PAIRING_TOKEN = pairingToken;
   const child = spawn(env.agentBin, [], {env: agentEnv, stdio: ['ignore', 'ignore', 'pipe']});
   let stderr = '';
@@ -253,6 +264,41 @@ test('API-driven PostgreSQL backups reach real S3, enforce retention and restore
       const result = await runJob(jobId);
       return result.statusCode === 201 ? result : undefined;
     }, 'a backup after the agent reconnects with its stored credential', 30_000);
+  });
+
+  await t.test('a MySQL restore through the API is staged, exact and keeps an inspectable recovery point', async () => {
+    await mysql('clouddeck_it_source', `SET SESSION cte_max_recursion_depth=10000;
+      DROP TABLE IF EXISTS e2e_child, e2e_parent;
+      CREATE TABLE e2e_parent(id INT PRIMARY KEY, label VARCHAR(64) NOT NULL) ENGINE=InnoDB;
+      CREATE TABLE e2e_child(id INT PRIMARY KEY, parent_id INT NOT NULL, FOREIGN KEY (parent_id) REFERENCES e2e_parent(id)) ENGINE=InnoDB;
+      INSERT INTO e2e_parent WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<2000) SELECT i, CONCAT('mysql-',i) FROM seq;
+      INSERT INTO e2e_child SELECT id, id FROM e2e_parent WHERE id<=500;`);
+    const expected = await mysqlFingerprint('clouddeck_it_source');
+    const mysqlSecretId = await secret('e2e-mysql-source', {host: '127.0.0.1', port: env.mysqlPort, username: 'clouddeck_it', password: env.mysqlPassword, sslMode: 'require'});
+    const created = await app.inject({method: 'POST', url: `/api/v1/organizations/${owner.organizationId}/backup-jobs`, headers: owner.headers, payload: {
+      name: 'E2E MySQL local', serverId, kind: 'mysql', source: 'clouddeck_it_source', sourceSecretId: mysqlSecretId, targetType: 'local', retentionCount: 2,
+    }});
+    assert.equal(created.statusCode, 201, created.body);
+    const backup = await runJob(created.json().id);
+    assert.equal(backup.statusCode, 201, backup.body);
+
+    await mysql('clouddeck_it_source', `DELETE FROM e2e_child WHERE id>100; UPDATE e2e_parent SET label='mutated' WHERE id<=10;`);
+    const mutated = await mysqlFingerprint('clouddeck_it_source');
+    assert.notEqual(mutated, expected);
+    const restored = await app.inject({method: 'POST', url: `/api/v1/backups/${backup.json().id}/restore`, headers: owner.headers, payload: {confirm: true}});
+    assert.equal(restored.statusCode, 201, restored.body);
+    assert.equal(await mysqlFingerprint('clouddeck_it_source'), expected, 'restored rows and content match the backup');
+    assert.equal(await mysql('clouddeck_it_source', 'SELECT COUNT(*) FROM e2e_child'), '500');
+    const pre = restored.json().pre_restore_database as string;
+    assert.match(pre, /^clouddeck_restore_[a-f0-9]{12}_pre$/);
+    assert.equal(await mysqlFingerprint(pre), mutated, 'the recovery point holds the replaced data');
+    const audit = (await pool.query(`SELECT metadata FROM audit_logs WHERE resource_id=$1 AND action='backup.restore.completed'`, [restored.json().id])).rows[0];
+    assert.equal(audit.metadata.preRestoreDatabase, pre);
+    const leftovers = await mysql('clouddeck_it_source', `SELECT COALESCE(GROUP_CONCAT(schema_name),'') FROM information_schema.schemata WHERE schema_name LIKE 'clouddeck\\\\_restore\\\\_%' AND schema_name<>'${pre}'`);
+    assert.equal(leftovers, '', 'no staging database remains');
+    await mysql('clouddeck_it_source', `DROP DATABASE \`${pre}\`; DROP TABLE e2e_child, e2e_parent;`);
+    const removed = await app.inject({method: 'DELETE', url: `/api/v1/backup-jobs/${created.json().id}`, headers: owner.headers, payload: {confirm: true}});
+    assert.equal(removed.statusCode, 200, removed.body);
   });
 
   await t.test('deleting the job removes every stored S3 object', async () => {

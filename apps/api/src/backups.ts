@@ -513,8 +513,11 @@ export async function backupRoutes(app:FastifyInstance){
       }else{
         throw new Error('Unsupported backup kind for restore');
       }
-      const restored=z.object({restored:z.literal(true)}).strict().parse(raw);
-      void restored;
+      // MySQL staged restores report the database holding the replaced tables.
+      const restored=z.object({
+        restored:z.literal(true),
+        preRestoreDatabase:z.string().regex(/^clouddeck_restore_[a-f0-9]{12}_pre$/).optional()
+      }).strict().parse(raw);
       const completed=await transaction(async db=>{
         const updated=await db.query(
           `UPDATE backup_restores SET status='successful',finished_at=now(),error=NULL
@@ -524,9 +527,10 @@ export async function backupRoutes(app:FastifyInstance){
         );
         if(!updated.rowCount)throw new Error('Restore state changed unexpectedly');
         await audit(item.organization_id,userId,'backup.restore.completed','backup_restore',restore.id,request.ip,{
-          backupId,jobId:item.job_id,kind:item.kind,targetType:item.target_type
+          backupId,jobId:item.job_id,kind:item.kind,targetType:item.target_type,
+          ...(restored.preRestoreDatabase?{preRestoreDatabase:restored.preRestoreDatabase}:{})
         },db);
-        return updated.rows[0];
+        return {...updated.rows[0],...(restored.preRestoreDatabase?{pre_restore_database:restored.preRestoreDatabase}:{})};
       });
       reply.code(201);
       return completed;

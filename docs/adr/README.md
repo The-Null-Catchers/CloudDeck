@@ -5,6 +5,7 @@ Significant architectural decisions for CloudDeck, numbered sequentially. An acc
 | ADR | Title | Status |
 | --- | --- | --- |
 | [0001](0001-backup-operation-reconciliation.md) | Reconcile abandoned backup operations by elapsed time, and stage retention deletions | Accepted |
+| [0002](0002-mysql-staged-restore.md) | Restore MySQL through a staging database and one atomic table swap | Accepted |
 
 ## Format
 

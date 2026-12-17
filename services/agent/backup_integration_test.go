@@ -1139,6 +1139,7 @@ func runDatabaseRecovery(t *testing.T, env integrationEnv, h databaseHarness) {
 		}
 		remoteRestoreDuration = time.Since(start)
 		requireSource(t, want, "S3 restore")
+		h.requireRecoveryPoint(t, current)
 		requireSiblingUntouched(t)
 		requireOnlyEntries(t, staging, localKey)
 	})
@@ -1155,30 +1156,78 @@ func runDatabaseRecovery(t *testing.T, env integrationEnv, h databaseHarness) {
 		h.waitForIdle(t, sourceDatabase)
 		requireOnlyEntries(t, staging, localKey)
 		requireSiblingUntouched(t)
-		if h.kind == "postgres" {
-			// pg_restore runs in a single transaction, so nothing is half-applied.
-			requireSource(t, mutated, "interrupted PostgreSQL restore")
-			return
+		// PostgreSQL restores in one transaction; MySQL replays into a staging
+		// database and activates with one atomic RENAME TABLE. Either way an
+		// interrupted restore leaves the target exactly as it was.
+		requireSource(t, mutated, "interrupted restore")
+		if h.kind == "mysql" {
+			if got := h.restoreDatabases(t); got != "" {
+				t.Fatalf("interrupted MySQL restore left staging databases: %s", got)
+			}
 		}
-		// MySQL DDL commits implicitly; an interrupted replay can leave a
-		// partially restored database. Record the observed state for the runbook.
-		state := h.tables(t, sourceDatabase)
-		t.Logf("MySQL state after interrupted restore: tables=%q unchanged=%t", state, state == "recovery_audit,recovery_fixture,recovery_ledger" && h.fingerprint(t, sourceDatabase) == mutated)
 	})
 
 	t.Run("local restore after key rotation recovers exact content", func(t *testing.T) {
+		replaced := h.fingerprint(t, sourceDatabase)
 		start := time.Now()
 		if err := restoreDatabase(context.Background(), restorePayload("local", good)); err != nil {
 			t.Fatal(err)
 		}
 		requireSource(t, want, "local restore")
+		h.requireRecoveryPoint(t, replaced)
 		requireSiblingUntouched(t)
 		requireOnlyEntries(t, staging, localKey)
 		t.Logf("%s rows=%d ledger=%d fingerprint=%s s3_backup=%s s3_restore=%s local_restore=%s cipher_bytes=%d plaintext_sha256=%s",
 			h.kind, rows, ledger, want, remoteDuration.Round(time.Millisecond), remoteRestoreDuration.Round(time.Millisecond), time.Since(start).Round(time.Millisecond), remote.SizeBytes, remote.SHA256)
 	})
 
+	if h.kind == "mysql" {
+		t.Run("a dump with triggers is refused without touching the target", func(t *testing.T) {
+			useKeys(t, 1, map[uint32]string{1: env.keyV1})
+			h.exec(t, sourceDatabase, "CREATE TRIGGER recovery_audit_guard BEFORE INSERT ON recovery_audit FOR EACH ROW SET NEW.note = NEW.note")
+			id := newBackupID(t)
+			withTrigger, err := backup(context.Background(), id, "local", good)
+			h.exec(t, sourceDatabase, "DROP TRIGGER recovery_audit_guard")
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.mutate(t, sourceDatabase)
+			before := h.fingerprint(t, sourceDatabase)
+			err = restoreDatabase(context.Background(), databaseRestorePayload{BackupID: id, Kind: "mysql", DatabaseName: sourceDatabase, TargetType: "local", StorageKey: withTrigger.StorageKey, ExpectedSHA256: withTrigger.SHA256, Database: good})
+			requireErrorContaining(t, err, "views, routines, events or triggers")
+			requireSource(t, before, "refused trigger restore")
+			if got := h.restoreDatabases(t); got != "" {
+				t.Fatalf("refused restore left staging databases: %s", got)
+			}
+			_ = os.Remove(filepath.Join(staging, withTrigger.StorageKey))
+		})
+	}
+
 	if err := deleteS3Backup(context.Background(), bucket, remote.StorageKey); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// restoreDatabases lists leftover MySQL staged-restore databases.
+func (h databaseHarness) restoreDatabases(t *testing.T) string {
+	t.Helper()
+	return h.exec(t, sourceDatabase, `SELECT COALESCE(GROUP_CONCAT(schema_name ORDER BY schema_name),'') FROM information_schema.schemata WHERE schema_name LIKE 'clouddeck\\_restore\\_%'`)
+}
+
+// requireRecoveryPoint checks that a successful MySQL restore kept the replaced
+// tables in exactly one clouddeck_restore_<id>_pre database holding the
+// pre-restore state, then drops it. PostgreSQL has no recovery point.
+func (h databaseHarness) requireRecoveryPoint(t *testing.T, previous string) {
+	t.Helper()
+	if h.kind != "mysql" {
+		return
+	}
+	names := h.restoreDatabases(t)
+	if strings.Contains(names, ",") || !mysqlStagingName.MatchString(names) || !strings.HasSuffix(names, "_pre") {
+		t.Fatalf("expected exactly one pre-restore database, found %q", names)
+	}
+	if got := h.fingerprint(t, names); got != previous {
+		t.Fatalf("pre-restore database %s holds %s, expected the replaced state %s", names, got, previous)
+	}
+	h.exec(t, sourceDatabase, "DROP DATABASE "+quoteMySQLIdentifier(names))
 }

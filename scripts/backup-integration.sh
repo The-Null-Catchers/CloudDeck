@@ -83,8 +83,10 @@ up() {
     server -dir=/data -ip.bind=0.0.0.0 -master.volumeSizeLimitMB=32 -volume.max=128 -s3 -s3.port=8333 >/dev/null
   "$ENGINE" run -d --name "$NAME-postgres" -p "127.0.0.1:$PG_PORT:5432" --tmpfs /var/lib/postgresql/data \
     --env-file "$STATE/postgres.env" "$PG_IMAGE" >/dev/null
+  # Binary logging is on in MySQL 8.4; this lets the non-SUPER test account
+  # create the trigger used to verify that trigger-bearing dumps are refused.
   "$ENGINE" run -d --name "$NAME-mysql" -p "127.0.0.1:$MYSQL_PORT:3306" --tmpfs /var/lib/mysql \
-    --env-file "$STATE/mysql.env" "$MYSQL_IMAGE" >/dev/null
+    --env-file "$STATE/mysql.env" "$MYSQL_IMAGE" --log-bin-trust-function-creators=ON >/dev/null
 
   wait_for postgres "$ENGINE" exec "$NAME-postgres" pg_isready -U postgres -h 127.0.0.1
   wait_for mysql "$ENGINE" exec "$NAME-mysql" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot -h127.0.0.1 -e "SELECT 1"'
@@ -114,6 +116,10 @@ GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES, CR
   TRIGGER, EVENT, LOCK TABLES, CREATE ROUTINE, ALTER ROUTINE, EXECUTE ON clouddeck_it_source.* TO 'clouddeck_it'@'%';
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES, CREATE VIEW, SHOW VIEW,
   TRIGGER, EVENT, LOCK TABLES, CREATE ROUTINE, ALTER ROUTINE, EXECUTE ON clouddeck_it_sibling.* TO 'clouddeck_it'@'%';
+-- Staged restore: the agent creates clouddeck_restore_<id> (staging) and
+-- clouddeck_restore_<id>_pre (pre-restore recovery point) databases.
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES, CREATE VIEW, SHOW VIEW,
+  TRIGGER, EVENT, LOCK TABLES, CREATE ROUTINE, ALTER ROUTINE, EXECUTE ON \`clouddeck\_restore\_%\`.* TO 'clouddeck_it'@'%';
 SQL
 
   cat >"$STATE/test.env" <<ENV
