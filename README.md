@@ -91,6 +91,24 @@ npm run build
 cd services/agent && go test ./... && go build ./...
 ```
 
+## Tests and what they prove
+
+| Suite | Runs in CI job | Covers |
+|---|---|---|
+| `npm test` (API, web, shared) against PostgreSQL 17 and Redis 7 | `node` | Main API flows; workspace isolation (`workspace-isolation.test.ts`, `permissions.test.ts`); deployment leases and transition races; separate-process Redis routing |
+| `go test ./...` in `services/agent` | `agent` | Typed Docker, systemd, deployment and backup operations; archive path safety; terminal sessions |
+| Playwright (`apps/web/e2e`) | `e2e` | Sign-in and dashboard on a seeded synthetic workspace |
+| `scripts/backup-integration.sh up && … test` | `backup-integration` | The real Go agent against disposable servers: S3, PostgreSQL and MySQL backup and restore, and the agent lifecycle (pairing, a killed agent going offline and recovering, a viewer denied and an owner allowed to restart a container, with audit) |
+
+The integration script needs Docker, or rootless Podman with its socket started (`systemctl --user start podman.socket`). The `backup-integration` job uploads a redacted, timestamped record of the agent lifecycle run as `clouddeck-agent-lifecycle-evidence`. Results and the revisions they were taken at are in [portfolio evidence](docs/PORTFOLIO_EVIDENCE.md).
+
+### Limits
+
+- The agent is tested as a local process next to the API, not as an installed systemd service on a separate host.
+- The gallery screenshots use a synthetic workspace; they show UI behaviour, not real infrastructure.
+- Multi-instance failover, disaster-recovery drills, load tests and mobile signing are not verified (see [feature status](docs/FEATURE_STATUS.md) and the [recovery runbook](docs/RECOVERY_RUNBOOK.md)).
+- Requests refused by role checks return 403 and are not written to the audit log.
+
 ## Backup encryption requirement
 
 New local and S3 backup payloads require a base64-encoded 32-byte `CLOUDDECK_BACKUP_ENCRYPTION_KEY` in the **agent environment**. Set `CLOUDDECK_BACKUP_ENCRYPTION_KEY_VERSION` to a positive integer (default `1`). When rotating keys, retain older versions as `CLOUDDECK_BACKUP_ENCRYPTION_KEY_V<version>` until every backup encrypted with them has expired or been safely migrated. Do not commit keys to Git or include them in screenshots. Backups fail closed when the active key is absent or invalid.
