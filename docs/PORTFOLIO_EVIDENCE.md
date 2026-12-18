@@ -142,3 +142,17 @@ Branch `feat/mysql-staged-restore`, stacked on PR #88. The owner chose the stagi
 Unit tests cover the dump filter: it drops `CREATE DATABASE`/`USE`; refuses foreign `USE`, `DELIMITER`, views, triggers, events and `ALTER DATABASE`; doesn't flag the same text inside row data; and keeps passwords out of every `mysql` invocation. Also passing: Go test, race, build and vet; npm lint and typecheck; **91/91 API tests**; 2/2 web tests; and the production build.
 
 Not covered: MySQL 8.0 servers (CI only uses the 8.0 client), dumps with views/routines/events/triggers (refused by design), cross-table foreign keys from tables outside the backup, and an agent killed mid-restore (leaves a staging database; see the runbook).
+
+## December 18 agent lifecycle and access roles
+
+`apps/api/test/real-agent/agent-lifecycle-e2e.test.ts` runs in the `backup-integration` job: the real API in the test process, the disposable PostgreSQL control plane, and the real Go agent binary talking to the container engine's Docker API. It covers the three portfolio milestones:
+
+1. **Pairing and metrics.** A synthetic owner creates a server and the agent pairs with the one-time token. The token is then consumed (`pairing_hash` cleared; reusing it returns 401). The agent sends its hello (version, OS, architecture), and its first metrics sample is returned by `GET /servers/:id/metrics` to the owner and to a viewer.
+2. **Offline and online.** The agent process is killed. A closed connection alone leaves the server `online`; after the 90 s heartbeat threshold the offline sweep (the same function production runs every 30 s) marks it `offline` and opens a `server.offline` alert. No measurements arrive while it is down. Restarted from its saved credential, without a pairing token, the agent reconnects; the server is `online` again, the alert is `resolved`, and a new per-minute metrics bucket appears.
+3. **Authorized operation and read-only denial.** The target is a disposable container that only loops. A viewer's restart request returns 403: the container's `State.StartedAt` is unchanged and no `docker.restart.*` audit entry exists for the viewer, because the request is refused before the operation starts. The owner's identical request returns 200; `StartedAt` changes (read through the engine's own CLI, independent of the agent), and the audit log records `docker.restart.requested` then `docker.restart.succeeded`.
+
+The test writes a redacted record of each step with timestamps (`CLOUDDECK_IT_EVIDENCE_FILE`), which CI uploads as `clouddeck-agent-lifecycle-evidence`. It names the roles, never the pairing token or credential.
+
+Local run on 2026-12-18 at `b624fac` plus this change: rootless Podman (the agent used Podman's Docker-compatible socket), PostgreSQL 17, Go 1.23, Node 26. All five tests passed in 124 s; the server went offline 92 s after the agent stopped.
+
+Limits: the agent ran as a local process, not as an installed systemd service on a separate host. Denied requests are not written to the audit log (they are refused with 403 before any operation); this test records that behaviour rather than changing it.
