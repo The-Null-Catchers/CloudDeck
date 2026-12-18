@@ -24,9 +24,9 @@ This roadmap applies to this repository and follows the shared Null Catchers por
 
 The [feature status](docs/FEATURE_STATUS.md) documents pairing, heartbeats, access roles, and auditing.
 
-1. [ ] Pair an agent and show its metrics. Stop and restart it, confirming offline and online transitions and resumed measurements.
-2. [ ] Run an authorized operation on a test service and verify that a read-only account is denied. Record both outcomes.
-3. [ ] Capture pairing, status, and audit evidence with a SHA, timestamps, and test roles. Use synthetic or redacted pairing data.
+1. [x] Pair an agent and show its metrics. Stop and restart it, confirming offline and online transitions and resumed measurements. *(Real Go agent in `agent-lifecycle-e2e.test.ts`: paired with a one-time token, offline with an alert after the 90 s heartbeat threshold, back online from its saved credential with the alert resolved and new measurements. See [evidence](docs/PORTFOLIO_EVIDENCE.md#december-18-agent-lifecycle-and-access-roles).)*
+2. [x] Run an authorized operation on a test service and verify that a read-only account is denied. Record both outcomes. *(The owner restarts a disposable container through the agent: 200, a new start time, audited as requested and succeeded. A viewer gets 403 and the container is untouched.)*
+3. [x] Capture pairing, status, and audit evidence with a SHA, timestamps, and test roles. Use synthetic or redacted pairing data. *(Each `backup-integration` CI run uploads `clouddeck-agent-lifecycle-evidence`: commit, timestamped steps, roles and audit actions, with the pairing token redacted.)*
 
 ## Portfolio acceptance checklist
 

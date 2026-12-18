@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Disposable backup/restore integration infrastructure for the CloudDeck agent.
 #
-#   scripts/backup-integration.sh up     start S3 (SeaweedFS), PostgreSQL and MySQL
+#   scripts/backup-integration.sh up     start S3 (SeaweedFS), PostgreSQL, MySQL and a
+#                                        target container for agent lifecycle tests
 #   scripts/backup-integration.sh test   run the Go agent suite, then the API workflow
 #                                        suite (real API + real agent binary)
 #   scripts/backup-integration.sh down   remove containers and the credential state
@@ -41,6 +42,13 @@ engine() {
 ENGINE="$(engine)"
 
 secret() { openssl rand -hex "$1"; }
+
+# The agent talks to the Docker Engine API; rootless Podman serves the same API
+# on its user socket (systemctl --user start podman.socket).
+docker_socket() {
+  if [[ "$ENGINE" == docker ]]; then echo /var/run/docker.sock; return; fi
+  echo "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/podman/podman.sock"
+}
 
 mask() {
   # GitHub Actions hides registered values in every later log line.
@@ -87,6 +95,11 @@ up() {
   # create the trigger used to verify that trigger-bearing dumps are refused.
   "$ENGINE" run -d --name "$NAME-mysql" -p "127.0.0.1:$MYSQL_PORT:3306" --tmpfs /var/lib/mysql \
     --env-file "$STATE/mysql.env" "$MYSQL_IMAGE" --log-bin-trust-function-creators=ON >/dev/null
+
+  # A harmless target for the agent's Docker lifecycle test: it only loops, and
+  # exits at once on SIGTERM so a restart takes about a second.
+  "$ENGINE" run -d --name "$NAME-target" --entrypoint sh "$PG_IMAGE" \
+    -c 'trap "exit 0" TERM; while :; do sleep 1; done' >/dev/null
 
   wait_for postgres "$ENGINE" exec "$NAME-postgres" pg_isready -U postgres -h 127.0.0.1
   wait_for mysql "$ENGINE" exec "$NAME-mysql" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot -h127.0.0.1 -e "SELECT 1"'
@@ -136,6 +149,9 @@ CLOUDDECK_IT_E2E_BUCKET=clouddeck-e2e
 CLOUDDECK_IT_CONTROL_DATABASE_URL=postgres://clouddeck_control:$control_db@127.0.0.1:$PG_PORT/clouddeck_control
 CLOUDDECK_IT_JWT_SECRET=$jwt_secret
 CLOUDDECK_IT_MASTER_KEY=$master_key
+CLOUDDECK_IT_ENGINE=$ENGINE
+CLOUDDECK_IT_DOCKER_SOCKET=$(docker_socket)
+CLOUDDECK_IT_TARGET_CONTAINER=$("$ENGINE" inspect --format '{{.Id}}' "$NAME-target")
 ENV
   rm -f "$STATE/s3.env" "$STATE/postgres.env" "$STATE/mysql.env"
   echo "Disposable backup infrastructure is ready ($ENGINE): S3 127.0.0.1:$S3_PORT, PostgreSQL 127.0.0.1:$PG_PORT, MySQL 127.0.0.1:$MYSQL_PORT"
@@ -159,7 +175,7 @@ run_tests() {
 
 down() {
   local ids
-  "$ENGINE" rm -f -v "$NAME-s3" "$NAME-postgres" "$NAME-mysql" >/dev/null 2>&1 || true
+  "$ENGINE" rm -f -v "$NAME-s3" "$NAME-postgres" "$NAME-mysql" "$NAME-target" >/dev/null 2>&1 || true
   rm -rf "$STATE"
   ids="$("$ENGINE" ps -a --filter "name=$NAME-" --format '{{.Names}}')"
   if [[ -n "$ids" ]]; then echo "Containers were not removed: $ids" >&2; exit 1; fi

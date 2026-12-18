@@ -158,7 +158,8 @@ jobs:
     # disposable loopback containers with per-run synthetic credentials.
     # Deliberately not a required check: the required names above are unchanged.
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # The agent lifecycle test waits out the 90 s offline threshold.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -178,10 +179,21 @@ jobs:
         run: scripts/backup-integration.sh up
       - name: Run backup and restore integration tests
         run: scripts/backup-integration.sh test
+        env:
+          CLOUDDECK_IT_EVIDENCE_FILE: ${{ runner.temp }}/agent-lifecycle-evidence.json
+          CLOUDDECK_IT_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Upload agent lifecycle evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clouddeck-agent-lifecycle-evidence
+          path: ${{ runner.temp }}/agent-lifecycle-evidence.json
+          if-no-files-found: warn
+          retention-days: 90
       - name: Print infrastructure logs on failure
         if: failure()
         run: |
-          for name in clouddeck-it-s3 clouddeck-it-postgres clouddeck-it-mysql; do
+          for name in clouddeck-it-s3 clouddeck-it-postgres clouddeck-it-mysql clouddeck-it-target; do
             echo "--- $name ---"
             docker logs --tail 100 "$name" 2>&1 || true
           done
