@@ -34,6 +34,18 @@ Allowlisted directories, local Docker volumes, and PostgreSQL/MySQL sources can 
 - **PostgreSQL plus Redis versus Redis-only queues/state:** durable history and recovery at the cost of maintaining two stateful services.
 - **Single-target rollout versus canary orchestration:** a smaller reproducible first milestone, with rollout sophistication deferred until measurable deployment needs justify it.
 
+## An actual failure: losing an agent
+
+The failure CloudDeck must handle most often is an agent that disappears without saying goodbye: the host reboots, the process is killed, or the network drops. The integration test reproduces this with the real Go agent and `SIGKILL`, so the agent sends nothing on the way out.
+
+**Decision: heartbeats, not the socket, decide liveness.** A closed WebSocket does not mark a server offline. Only the absence of heartbeats for 90 s does, checked by a sweep every 30 s. The alternative, marking the server offline as soon as its socket closes, reacts faster but raises an alert on every API restart, load-balancer reconnect or brief network blip. The cost is detection latency: in the recorded run the server went offline 92 s after the kill, and an alert opened at the same moment.
+
+**Recovery without operator action.** The agent restarts from the credential it saved during pairing; the one-time pairing token is already consumed and is refused if replayed. On its first heartbeat the server returns to online, the offline alert resolves, and measurements resume in a new per-minute bucket. Nothing in between is backfilled: the gap in the metrics is the honest record of the outage.
+
+**Decision: authorization before dispatch.** In the same run a viewer asks the agent to restart a container and an owner makes the identical request. Role checks run in the API before any command reaches the agent, so the viewer's request returns 403 and the container's start time is unchanged, while the owner's request is audited as requested and then succeeded. The alternative, letting the agent enforce roles, would need role data on every host and would leave a compromised control-plane path able to reach the agent anyway. A consequence worth noting: denied requests are refused before anything is recorded, so they do not appear in the audit log.
+
+The timestamps for each step are in [portfolio evidence](PORTFOLIO_EVIDENCE.md#december-18-agent-lifecycle-and-access-roles).
+
 ## Known limitations and evidence
 See [Feature status](FEATURE_STATUS.md), [Agent protocol](AGENT_PROTOCOL.md), and [Portfolio evidence](PORTFOLIO_EVIDENCE.md). CI results do not replace production-host permission testing, disaster-recovery drills, multi-instance failure injection, or mobile signing. The project is not claimed production-ready until these gates are verified.
 
